@@ -16,8 +16,9 @@
 주의
   - 이 콘솔은 크롬을 직접 띄우지 않는다. AHK가 띄운 '디버그 모드 크롬'(포트 9222)에
     "붙어서" 동작한다. 따라서 먼저 [로그인 자동화 실행]으로 크롬을 띄워야 한다.
-  - 출결은 [저장]까지만 하고, '출결마감'(확정)과 복무 '상신'은 누르지 않는다(설계상 의도).
-    저장도 무조건 하지 않고, 입력이 끝난 뒤 사람에게 한 번 물어본 다음에 누른다.
+  - 출결 [저장]·[출결마감]은 선생님이 콘솔에서 그 단계 버튼을 누르고 확인창에서 '예'를 눌렀을 때만 누른다.
+    (2026-11-24 선생님 요청으로 일일 출결마감 추가. 마감 뒤엔 '☞ 일출결마감완료'를 다시 읽어 확인한다.)
+    복무 '상신'은 여전히 누르지 않는다.
 
 필요 패키지:  pip install websocket-client  (plyer는 선택)
 """
@@ -51,6 +52,12 @@ try:
     HAS_GIAN = True
 except Exception:
     HAS_GIAN = False
+
+try:
+    import bokmu_fill  # 나이스 복무(근무상황) 신청 창 채우기 — 승인요청은 선생님이
+    HAS_BOKMU = True
+except Exception:
+    HAS_BOKMU = False
 
 try:
     import pymysql  # pip install pymysql — 알림장 전달사항을 학교 MySQL에서 직접 읽기(순수 파이썬)
@@ -1340,6 +1347,22 @@ NEIS_HELPER_JS = r"""
       return JSON.stringify({cols: cols, rows: out});
     },
 
+    // 한 학생 줄의 지금 표시(마감 칸 + 조회·교시·종례 칸) — 입력 뒤 나이스가 어떻게 채웠는지 보여 주려고
+    rowMarks: function(no, name){
+      var h = header();
+      if(!h) return JSON.stringify({err: '그리드 헤더를 못 찾았습니다'});
+      var p = pick(h, no, name);
+      if(p.err) return JSON.stringify({err: p.err});
+      var cols = h.cols, marks = [];
+      for(var c=0;c<cols.length;c++){
+        if(cols[c] !== '조회' && cols[c] !== '종례' && !/교시$/.test(cols[c])) continue;
+        var t = txt(p.row.cell(c));
+        if(t && t !== '미마감') marks.push(cols[c] + ':' + t);
+      }
+      var iM = cols.indexOf('마감');
+      return JSON.stringify({magam: iM >= 0 ? txt(p.row.cell(iM)) : '', marks: marks.join(' ')});
+    },
+
     // ── 날짜칸 ──────────────────────────────────────────────
     dateXY: function(){
       var ins = document.querySelectorAll('input');
@@ -1583,6 +1606,9 @@ def do_load_roster_by_date(port, date8, match="sen.neis.go.kr"):
         if not got.get("rows"):
             return None, ("조회했는데 학생이 0명입니다 — 나이스 화면에서 학년·반·일자가 맞는지, "
                           "[조회]가 눌렸는지 확인하세요")
+        info = _sc(cdp, "info()")
+        got["title"] = info.get("title", "")
+        got["marks"] = info.get("marks") or []
         return got, "ok"
     except Exception as e:
         return None, str(e)
@@ -1608,10 +1634,54 @@ def _judge_save(body):
     return True, body[:120]
 
 
-def do_write_attendance(port, match, tasks, logf=None):
+def _screen_date_ok(cdp, date8):
+    """나이스 화면 제목의 날짜가 date8인지. → None 또는 안내 문구. 엉뚱한 날에 넣거나 마감하는 게 제일 나쁘다."""
+    if not date8:
+        return None
+    want = "{}.{}.{}".format(date8[:4], date8[4:6], date8[6:])
+    # 날짜칸과 표 제목을 둘 다 본다. 날짜를 바꾸는 도중엔 제목이 옛 날짜로 남아 있어서
+    # 제목만 보면 '다른 날 화면'에서 [출결마감]을 누를 수 있었다. (2026-11-24 시험 중 발견)
+    for _ in range(3):
+        if _sc(cdp, "dlg()").get("open"):
+            return "나이스에 창이 떠 있습니다 — 닫은 뒤 다시 해 주세요"
+        seen = _sc(cdp, "dates()")
+        title = _sc(cdp, "info()").get("title") or ""
+        if isinstance(seen, list) and seen == [want] and want in title:
+            return None
+        time.sleep(0.8)
+    return "나이스 화면이 {}이 아닙니다(날짜칸: {} / 표: {}) — [명단 불러오기]를 다시 눌러 주세요".format(
+        want, ", ".join(seen) if isinstance(seen, list) else "?", title or "제목 못 읽음")
+
+
+def att_click_periods(jong, g_from, g_to):
+    """종류·교시 범위 → 눌러야 할 교시 칸 이름들. 나이스는 경계 교시 한 칸만 누르면 나머지를 채운다
+       (공개 neis-automation-kit 실측과 같음):
+         지각 ~N교시  → N교시 한 칸 (조회~N교시가 빠짐, 조회만 늦었으면 '조회')
+         조퇴 N교시~  → N교시 한 칸 (N교시~끝이 빠짐)
+         결과 A~B교시 → A..B 각 칸 (빠진 교시마다)
+       결석은 교시를 누르지 않는다. → (칸 이름 목록, 오류 문구)"""
+    def nm(g):
+        return "조회" if g == 0 else "{}교시".format(g)
+    if jong == "지각":
+        g = g_to if g_to is not None else g_from
+        return ([nm(g)], None) if g is not None else ([], "지각인데 '몇 교시까지' 늦었는지가 비어 있습니다")
+    if jong == "조퇴":
+        g = g_from if g_from is not None else g_to
+        return ([nm(g)], None) if g is not None else ([], "조퇴인데 '몇 교시부터' 빠졌는지가 비어 있습니다")
+    if jong == "결과":
+        a = g_from if g_from is not None else g_to
+        b = g_to if g_to is not None else g_from
+        if a is None:
+            return [], "결과인데 빠진 교시가 비어 있습니다"
+        a, b = min(a, b), max(a, b)
+        return [nm(g) for g in range(max(a, 1), b + 1)], None
+    return [], None
+
+
+def do_write_attendance(port, match, tasks, logf=None, date8=None):
     """예외 학생들을 출결 화면에 '입력'한다. 저장은 하지 않는다.
 
-    tasks: [{no, name, gubun, jongryu, gyosi(int|None), reason}]
+    tasks: [{no, name, gubun, jongryu, gyosi_from, gyosi_to (int|None, 조회=0), reason}]
     반환: ({"done": [...], "fail": [{name, why}]}, status)
 
     ⚠️ 교시 없는 조퇴·지각은 넣지 않는다. 나이스는 교시 없는 조퇴·지각이 한 줄이라도
@@ -1626,6 +1696,9 @@ def do_write_attendance(port, match, tasks, logf=None):
         return None, st
     done, fail = [], []
     try:
+        bad = _screen_date_ok(cdp, date8)
+        if bad:
+            return None, bad
         head = _sc(cdp, "read()")
         if head.get("err"):
             return None, head["err"]
@@ -1635,22 +1708,22 @@ def do_write_attendance(port, match, tasks, logf=None):
             no, name = t["no"], t["name"]
             gubun, jong = t["gubun"], t["jongryu"]
             who = "{}번 {}".format(no, name)
+            if "gyosi" in t and "gyosi_from" not in t:          # 예전 형식(교시 하나)
+                t = dict(t, gyosi_from=t["gyosi"], gyosi_to=t["gyosi"])
 
             # 교시 확인은 '누르기 전에' 끝낸다
-            col = None
-            if jong in ("조퇴", "지각"):
-                g = t.get("gyosi")
-                if g is None:
-                    fail.append({"name": who, "why": "{}인데 교시가 비어 있습니다 — 넣으면 그날 저장이 통째로 막힙니다".format(jong)})
-                    say("  ❌ {} — 교시 없음, 건너뜀".format(who))
-                    continue
-                col = "조회" if g == 0 else "{}교시".format(g)
-                if cols and col not in cols:
-                    have = [c for c in cols if c.endswith("교시")]
-                    fail.append({"name": who, "why": "이 날 화면에 '{}' 칸이 없습니다(있는 교시: {})".format(
-                        col, ", ".join(have) or "없음")})
-                    say("  ⛔ {} — 없는 교시({}), 건너뜀".format(who, col))
-                    continue
+            clicks, why = att_click_periods(jong, t.get("gyosi_from"), t.get("gyosi_to"))
+            if why:
+                fail.append({"name": who, "why": why + " — 넣으면 그날 저장이 통째로 막힐 수 있습니다"})
+                say("  ❌ {} — {}, 건너뜀".format(who, why))
+                continue
+            missing = [c for c in clicks if cols and c not in cols]
+            if missing:
+                have = [c for c in cols if c.endswith("교시")]
+                fail.append({"name": who, "why": "이 날 화면에 '{}' 칸이 없습니다(있는 교시: {})".format(
+                    ", ".join(missing), ", ".join(have) or "없음")})
+                say("  ⛔ {} — 없는 교시({}), 건너뜀".format(who, ", ".join(missing)))
+                continue
 
             applied = False
             try:
@@ -1687,13 +1760,13 @@ def do_write_attendance(port, match, tasks, logf=None):
                 _click_at(cdp, p, 0.6)
                 applied = True
 
-                # 2) 조퇴·지각이면 교시 칸까지
-                if col:
+                # 2) 조퇴·지각·결과면 교시 칸까지
+                for col in clicks:
                     cell = _sc(cdp, "cellXY({})".format(_a(no, name, col)))
                     if cell.get("err"):
-                        raise RuntimeError(cell["err"])
+                        raise RuntimeError("{} 칸: {}".format(col, cell["err"]))
                     _click_at(cdp, cell, 0.5)
-                    # 교시 칸을 누르면 팝업이 다시 열린다. 이때 창 제목이 다를 수 있어
+                    # 교시 칸을 누르면 팝업이 다시 열릴 수 있다. 창 제목이 다를 수 있어
                     # '출결마감구분' 팝업으로 못 찾으면 '지금 떠 있는 창'에서 [적용]을 찾는다.
                     p = _sc(cdp, "popupXY({})".format(_a("적용", "btn")))
                     if p.get("err"):
@@ -1701,9 +1774,18 @@ def do_write_attendance(port, match, tasks, logf=None):
                     if not p.get("err"):
                         _click_at(cdp, p, 0.4)
 
-                label = "{}{}{}".format(gubun, jong, " " + col if col else "")
-                done.append({"name": who, "what": label})
-                say("  ✅ {} : {}".format(who, label))
+                rm = _sc(cdp, "rowMarks({})".format(_a(no, name)))
+                shown = rm.get("marks") or ""
+                span = ""
+                if jong == "지각":
+                    span = " ~" + clicks[0]
+                elif jong == "조퇴":
+                    span = " " + clicks[0] + "~"
+                elif clicks:
+                    span = " " + (clicks[0] if len(clicks) == 1 else "{}~{}".format(clicks[0], clicks[-1]))
+                label = "{}{}{}".format(gubun, jong, span)
+                done.append({"name": who, "what": label, "shown": shown})
+                say("  ✅ {} : {}{}".format(who, label, "  → 나이스 표시: " + shown if shown else ""))
             except Exception as e:
                 why = str(e)
                 if applied:
@@ -1774,6 +1856,91 @@ def do_save_attendance(port, match, logf=None):
         good, msg = _judge_save(body)
         say(("  💾 " if good else "  ⚠️ ") + msg)
         return good, msg
+    except Exception as e:
+        return False, str(e)
+    finally:
+        cdp.close()
+
+
+def do_close_attendance(port, match, date8, logf=None):
+    """일일출결관리 화면의 [출결마감]을 누른다 — 선생님이 콘솔에서 '예'를 누른 뒤에만 부른다.
+       나이스가 묻는 「…마감하시겠습니까?」는 [확인], 그 밖의 확인창(저장 안 한 자료 등)은 [취소]하고 멈춘다.
+       성공 판정은 창 글자가 아니라 화면의 '☞ 일출결마감완료' 표시로 한다. → (ok, 메시지)"""
+    def say(s):
+        if logf:
+            logf(s)
+
+    cdp, st = _att_open(port, match)
+    if not cdp:
+        return False, st
+    texts = []
+    try:
+        bad = _screen_date_ok(cdp, date8)
+        if bad:
+            return False, bad
+        marks = _sc(cdp, "info()").get("marks") or []
+        if any("일출결마감완료" in m for m in marks):
+            return True, "이미 마감돼 있습니다 (☞ 일출결마감완료)"
+        _closed, left = _neis_close_notice(cdp)
+        if left:
+            return False, "나이스 확인창이 떠 있습니다 — 직접 처리해 주세요: 「{}」".format(left[:80])
+        bad = _screen_date_ok(cdp, date8)                 # 누르기 직전에 한 번 더
+        if bad:
+            return False, bad
+
+        btn = _sc(cdp, "btnXY('출결마감')")
+        if btn.get("err"):
+            return False, "[출결마감] 버튼을 못 찾았습니다 — " + btn["err"]
+        _click_at(cdp, btn, 0.8)
+        say("  · [출결마감] 클릭")
+
+        answered = False
+        t0 = time.time()
+        while time.time() - t0 < 12:
+            d = _sc(cdp, "dlg()")
+            if not d.get("open"):
+                if answered or texts:
+                    break
+                time.sleep(0.4)
+                continue
+            body = d.get("text") or ""
+            if "처리 중" in body:
+                time.sleep(0.4)
+                continue
+            texts.append(body)
+            if "하시겠습니까" in body and not answered:
+                if "마감" in body and "저장" not in body:
+                    ok = _sc(cdp, "dlgBtnXY('확인')")
+                    if ok.get("err"):
+                        return False, "마감 확인창의 [확인]을 못 찾았습니다: 「{}」".format(body[:80])
+                    _click_at(cdp, ok, 0.9)
+                    answered = True
+                    say("  · 마감 확인")
+                    continue
+                no = _sc(cdp, "dlgBtnXY('취소')")
+                if not no.get("err"):
+                    _click_at(cdp, no, 0.5)
+                return False, "나이스가 다른 걸 물어서 마감을 멈췄습니다: 「{}」".format(body[:120])
+            ok = _sc(cdp, "dlgBtnXY('확인')")             # 결과·알림창 → 닫고 화면 표시로 판정
+            if not ok.get("err"):
+                _click_at(cdp, ok, 0.6)
+            break
+
+        # 화면 표시로 판정 (안 바뀌면 그날을 다시 조회해서 본다)
+        want = "{}.{}.{}".format(date8[:4], date8[4:6], date8[6:])
+        for i in range(2):
+            for _ in range(8):
+                info = _sc(cdp, "info()")
+                marks = info.get("marks") or []
+                if want in (info.get("title") or "") and any("일출결마감완료" in m for m in marks):
+                    msg = "마감됨 (☞ {})".format(", ".join(marks))
+                    say("  🔒 " + msg)
+                    return True, msg + ("\n나이스: 「{}」".format(texts[-1][:120]) if texts else "")
+                time.sleep(0.5)
+            if i == 0:
+                _neis_goto_date(cdp, date8)
+        return False, ("마감됐는지 확인하지 못했습니다 — 화면 표시: {}{}".format(
+            ", ".join(marks) or "없음", "\n나이스: 「{}」".format(texts[-1][:160]) if texts else ""))
     except Exception as e:
         return False, str(e)
     finally:
@@ -3394,6 +3561,7 @@ class ConsoleApp:
 
         self._build_today()          # 오늘 = 건수 카드 + 세션 유지 + 결재 관제
         self._build_query()
+        self._build_bokmu()          # → self.tab_bokmu (나이스 업무 하위)
         self._build_template()       # → self.tab_tpl (나이스 업무 하위)
         self._build_attendance()     # → self.tab_att (나이스 업무 하위)
         self._build_perf()           # → self.tab_perf (나이스 업무 하위)
@@ -3406,7 +3574,7 @@ class ConsoleApp:
         self._build_gian()
 
         self._select_tab(self.tab_today)      # 기본 상위 탭
-        self._select_subtab(self.tab_tpl)     # 기본 하위 탭
+        self._select_subtab(self.tab_bokmu)   # 기본 하위 탭
 
         log_wrap = ttk.LabelFrame(self.root, text="실행 로그", padding=6)
         log_wrap.pack(fill="both", expand=False, padx=12, pady=(0, 10))
@@ -4826,10 +4994,12 @@ class ConsoleApp:
         subbar.pack(fill="x")
         subcon = ttk.Frame(parent)
         subcon.pack(fill="both", expand=True, padx=12, pady=(2, 10))
+        self.tab_bokmu = ttk.Frame(subcon, padding=(0, 8, 0, 0))
         self.tab_tpl = ttk.Frame(subcon, padding=(0, 8, 0, 0))
         self.tab_att = ttk.Frame(subcon, padding=(0, 8, 0, 0))
         self.tab_perf = ttk.Frame(subcon, padding=(0, 8, 0, 0))
         subdefs = [
+            ("복무 신청",          self.tab_bokmu, "#3a6ea5", "#dde8f4"),
             ("복무·기안 템플릿",   self.tab_tpl,  "#7b5ea7", "#ece4f4"),
             ("출결 마감",          self.tab_att,  "#c0504d", "#f4e2e1"),
             ("수행평가 누락 확인", self.tab_perf, "#2a7f62", "#d7eee5"),
@@ -4974,6 +5144,195 @@ class ConsoleApp:
         self.perf_seq = 0
         self._perf_last_sig = None
 
+    # ---------- 복무 신청 (나이스 근무상황신청 창 채우기) ----------
+    def _build_bokmu(self):
+        frm = self.tab_bokmu
+        bcfg = self.cfg.setdefault("bokmu", {"contact": "", "presets": []})
+        ttk.Label(frm, foreground="#b35c00", font=("Malgun Gothic", 11, "bold"), text=(
+            "나이스 '근무상황신청' 창을 채워 둡니다. [승인요청]·결재선·상신은 선생님이 나이스에서 직접 누르세요.")
+        ).pack(anchor="w")
+        ttk.Label(frm, foreground="#666", justify="left", wraplength=940, text=(
+            "나이스에 로그인만 돼 있으면 됩니다 — 복무 > 개인근무상황관리 > [신청] 창을 열고 구분·날짜·시각·연락처·사유를 넣은 뒤, "
+            "나이스가 계산한 신청시간을 읽어 보여 줍니다. 채우는 동안 나이스 창이 앞으로 나옵니다(창이 최소화돼 있으면 목록이 안 열려요).\n"
+            "연락처와 '자주 쓰는 신청'은 이 PC의 설정 파일에만 저장됩니다.")).pack(anchor="w", pady=(2, 8))
+
+        box = ttk.LabelFrame(frm, text="신청 내용", padding=10)
+        box.pack(fill="x")
+        kinds = list(bokmu_fill.KINDS) if HAS_BOKMU else []
+        self.bk_kind = tk.StringVar(value="조퇴")
+        self.bk_date = tk.StringVar(value=datetime.now().strftime("%Y%m%d"))
+        self.bk_date2 = tk.StringVar(value="")
+        self.bk_start = tk.StringVar(value="15:00")
+        self.bk_end = tk.StringVar(value="16:00")
+        self.bk_reason = tk.StringVar()
+        self.bk_contact = tk.StringVar(value=bcfg.get("contact", ""))
+        self.bk_child = tk.StringVar()
+        self.bk_over8 = tk.BooleanVar(value=False)
+
+        ttk.Label(box, text="종류").grid(row=0, column=0, sticky="w")
+        cb = ttk.Combobox(box, textvariable=self.bk_kind, state="readonly", width=12, values=kinds)
+        cb.grid(row=0, column=1, sticky="w", padx=(4, 14))
+        cb.bind("<<ComboboxSelected>>", lambda e: self._bk_kind_changed())
+        ttk.Label(box, text="날짜").grid(row=0, column=2, sticky="w")
+        ttk.Entry(box, textvariable=self.bk_date, width=10).grid(row=0, column=3, sticky="w", padx=(4, 2))
+        ttk.Label(box, text="~").grid(row=0, column=4)
+        ttk.Entry(box, textvariable=self.bk_date2, width=10).grid(row=0, column=5, sticky="w", padx=(2, 14))
+        ttk.Label(box, text="시각").grid(row=0, column=6, sticky="w")
+        ttk.Entry(box, textvariable=self.bk_start, width=6).grid(row=0, column=7, padx=(4, 2))
+        ttk.Label(box, text="~").grid(row=0, column=8)
+        ttk.Entry(box, textvariable=self.bk_end, width=6).grid(row=0, column=9, padx=(2, 4))
+        ttk.Label(box, text="(5분 단위로 맞춤)", foreground="#888").grid(row=0, column=10, sticky="w")
+
+        ttk.Label(box, text="사유").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(box, textvariable=self.bk_reason, width=58).grid(row=1, column=1, columnspan=7, sticky="we",
+                                                                   padx=(4, 4), pady=(8, 0))
+        ttk.Button(box, text="기본 문구", command=self._bk_default_reason).grid(row=1, column=8, columnspan=2,
+                                                                          sticky="w", pady=(8, 0))
+        ttk.Label(box, text="연락처").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(box, textvariable=self.bk_contact, width=16).grid(row=2, column=1, columnspan=2, sticky="w",
+                                                                    padx=(4, 4), pady=(8, 0))
+        ttk.Label(box, text="자녀명").grid(row=2, column=3, sticky="e", pady=(8, 0))
+        self.bk_child_e = ttk.Entry(box, textvariable=self.bk_child, width=10)
+        self.bk_child_e.grid(row=2, column=4, columnspan=2, sticky="w", padx=(4, 4), pady=(8, 0))
+        self.bk_over8_c = ttk.Checkbutton(box, text="만8세초과·초2이하", variable=self.bk_over8)
+        self.bk_over8_c.grid(row=2, column=6, columnspan=4, sticky="w", pady=(8, 0))
+        ttk.Label(box, foreground="#777", text=(
+            "※ 날짜 끝(~)은 여러 날일 때만. 하루 단위 연가·병가·41조는 08:00~16:00. "
+            "육아시간 자녀명은 나이스 목록에 나오는 이름 그대로(비우면 창에서 직접 고름)."
+        )).grid(row=3, column=0, columnspan=11, sticky="w", pady=(6, 0))
+
+        btn = ttk.Frame(frm); btn.pack(fill="x", pady=8)
+        self.bk_go = ttk.Button(btn, text="나이스 신청 창 채우기", command=self.bokmu_fill)
+        self.bk_go.pack(side="left")
+        ttk.Button(btn, text="자주 쓰는 신청으로 저장", command=self._bk_preset_add).pack(side="left", padx=6)
+        ttk.Button(btn, text="선택한 것 지우기", command=self._bk_preset_del).pack(side="left")
+
+        low = ttk.Frame(frm); low.pack(fill="both", expand=True)
+        pl = ttk.LabelFrame(low, text="자주 쓰는 신청 (눌러서 불러오기)", padding=6)
+        pl.pack(side="left", fill="y")
+        self.bk_presets = tk.Listbox(pl, width=46, height=9, exportselection=False)
+        self.bk_presets.pack(fill="y", expand=True)
+        self.bk_presets.bind("<<ListboxSelect>>", lambda e: self._bk_preset_load())
+        rl = ttk.LabelFrame(low, text="결과", padding=6)
+        rl.pack(side="left", fill="both", expand=True, padx=(8, 0))
+        self.bk_result = tk.Text(rl, height=9, wrap="word")
+        self.bk_result.pack(fill="both", expand=True)
+        self._bk_preset_refresh()
+        self._bk_kind_changed(keep_times=True)
+
+    def _bk_kind_changed(self, keep_times=False):
+        k = self.bk_kind.get()
+        child = HAS_BOKMU and k in bokmu_fill.CHILD_KINDS
+        self.bk_child_e.configure(state="normal" if child else "disabled")
+        self.bk_over8_c.configure(state="normal" if child else "disabled")
+        if not keep_times and HAS_BOKMU and k in bokmu_fill.DEFAULT_TIMES:
+            s0, e0 = bokmu_fill.DEFAULT_TIMES[k]
+            self.bk_start.set(s0); self.bk_end.set(e0)
+
+    def _bk_default_reason(self):
+        pre = self.cfg.get("leave_reason_presets", {})
+        k = self.bk_kind.get()
+        txt = {"조퇴": pre.get("조퇴"), "외출": pre.get("외출"), "지각": pre.get("지각"),
+               "연가(하루)": pre.get("연가"), "병가(하루)": pre.get("병가"),
+               "병조퇴": "병원 진료", "병외출": "병원 진료", "병지각": "병원 진료",
+               "육아시간": "자녀 돌봄", "41조 연수": "교육공무원법 제41조에 따른 연수"}.get(k) or ""
+        self.bk_reason.set(txt)
+
+    def _bk_request(self):
+        return {"kind": self.bk_kind.get(), "date": self.bk_date.get().strip(),
+                "date_end": self.bk_date2.get().strip() or self.bk_date.get().strip(),
+                "start": self.bk_start.get().strip(), "end": self.bk_end.get().strip(),
+                "reason": self.bk_reason.get().strip(), "contact": self.bk_contact.get().strip(),
+                "child": self.bk_child.get().strip(), "over8": bool(self.bk_over8.get())}
+
+    def _bk_preset_refresh(self):
+        self.bk_presets.delete(0, "end")
+        for pz in self.cfg.get("bokmu", {}).get("presets", []):
+            self.bk_presets.insert("end", "{}  {}~{}  {}".format(pz.get("kind"), pz.get("start"), pz.get("end"),
+                                                                pz.get("reason", "")[:22]))
+
+    def _bk_preset_add(self):
+        r = self._bk_request()
+        if not r["kind"] or not r["reason"]:
+            messagebox.showinfo("복무 신청", "종류와 사유를 넣은 뒤 저장하세요."); return
+        pz = {k: r[k] for k in ("kind", "start", "end", "reason", "child", "over8")}
+        bc = self.cfg.setdefault("bokmu", {"contact": "", "presets": []})
+        bc.setdefault("presets", [])
+        bc["presets"] = [x for x in bc["presets"] if x != pz] + [pz]
+        bc["contact"] = r["contact"]
+        save_config(self.cfg)
+        self._bk_preset_refresh()
+
+    def _bk_preset_del(self):
+        sel = self.bk_presets.curselection()
+        if not sel:
+            return
+        bc = self.cfg.setdefault("bokmu", {"contact": "", "presets": []})
+        del bc["presets"][sel[0]]
+        save_config(self.cfg)
+        self._bk_preset_refresh()
+
+    def _bk_preset_load(self):
+        sel = self.bk_presets.curselection()
+        if not sel:
+            return
+        pz = self.cfg.get("bokmu", {}).get("presets", [])[sel[0]]
+        self.bk_kind.set(pz.get("kind", "조퇴"))
+        self._bk_kind_changed(keep_times=True)
+        self.bk_start.set(pz.get("start", "")); self.bk_end.set(pz.get("end", ""))
+        self.bk_reason.set(pz.get("reason", "")); self.bk_child.set(pz.get("child", ""))
+        self.bk_over8.set(bool(pz.get("over8")))
+        self.bk_date.set(datetime.now().strftime("%Y%m%d")); self.bk_date2.set("")
+
+    def bokmu_fill(self):
+        if not (HAS_WS and HAS_BOKMU):
+            messagebox.showerror("오류", "websocket-client와 bokmu_fill.py가 필요합니다."); return
+        req, why = bokmu_fill.check_request(self._bk_request())
+        if why:
+            messagebox.showinfo("복무 신청", why); return
+        dd = req["date"] if req["date"] == req["date_end"] else "{} ~ {}".format(req["date"], req["date_end"])
+        if not messagebox.askyesno("나이스 신청 창을 채울까요?",
+                "{} · {} {}~{}\n사유: {}\n\n나이스 '근무상황신청' 창을 열어 칸만 채웁니다.\n"
+                "[승인요청]은 누르지 않으니, 나이스 창에서 확인하고 직접 누르세요.".format(
+                    req["kind"], dd, req["start"], req["end"], req["reason"])):
+            return
+        bc = self.cfg.setdefault("bokmu", {"contact": "", "presets": []})
+        if req["contact"] != "".join(ch for ch in bc.get("contact", "") if ch.isdigit()):
+            bc["contact"] = self.bk_contact.get().strip()
+            save_config(self.cfg)
+        self.bk_go.state(["disabled"])
+        self.bk_result.delete("1.0", "end")
+        self.bk_result.insert("end", "채우는 중… (나이스 화면이 움직입니다, 10~30초)\n")
+        match = self.cfg.get("attendance", {}).get("match", "sen.neis.go.kr")
+
+        def work():
+            ok, msg, got = bokmu_fill.fill_request(self._port(), match, req, find_target_pages, CDP,
+                                                   logf=lambda t: self.ui_post("log", t))
+            self.ui_post("bokmu", {"ok": ok, "msg": msg, "got": got, "req": req})
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_bokmu(self, p):
+        self.bk_go.state(["!disabled"])
+        got, req = p.get("got") or {}, p["req"]
+        lines = [("✓ " if p["ok"] else "⚠ ") + p["msg"], ""]
+        if got:
+            lines.append("나이스 창에 들어간 값:")
+            for k in ("근무상황대분류", "근무상황소분류", "신청기간 시작일자", "신청기간 종료일자",
+                      "시작 시", "시작 분", "종료 시", "종료 분", "신청시간", "연락처", "사유 또는 용무", "자녀명"):
+                if got.get(k):
+                    lines.append("  {} : {}".format(k, got[k]))
+            want = req["start"].split(":") + req["end"].split(":")
+            have = [got.get(k, "") for k in ("시작 시", "시작 분", "종료 시", "종료 분")]
+            if all(have) and have != want:
+                lines.append("  ⚠ 시각이 넣으려던 값({}~{})과 다릅니다 — 나이스 창에서 고치세요".format(req["start"], req["end"]))
+        if p["ok"]:
+            lines += ["", "→ 나이스 창에서 신청시간·사유를 확인하고 [승인요청] → 결재선 → [상신]은 직접 하세요."]
+        else:
+            lines += ["", "→ 채우다 멈춘 칸은 나이스 창에서 직접 고치면 됩니다. 창은 닫지 않았습니다."]
+        self.bk_result.delete("1.0", "end")
+        self.bk_result.insert("end", "\n".join(lines))
+        self.log("[{}] 복무 신청 채우기 — {}".format(datetime.now().strftime("%H:%M:%S"), p["msg"]))
+
     def _build_template(self):
         frm = self.tab_tpl
         # 복무 사유
@@ -5016,19 +5375,20 @@ class ConsoleApp:
 
     def _build_attendance(self):
         frm = self.tab_att
-        self.att_exceptions = {}   # no(str) -> (구분, 종류, 교시, 사유)
+        self.att_exceptions = {}   # no(str) -> (구분, 종류, 교시부터, 교시까지, 사유)
         self.att_cols = []
 
         ttk.Label(frm, foreground="#b35c00", justify="left", wraplength=940,
                   font=("Malgun Gothic", 11, "bold"), text=(
-            "나이스에 실제로 입력합니다. 저장은 따로 물어보고, 마감(확정)은 누르지 않습니다.")
+            "나이스에 실제로 입력합니다. [저장]과 [출결마감]은 누를 때마다 다시 물어봅니다.")
         ).pack(anchor="w", pady=(0, 2))
         ttk.Label(frm, foreground="#666", justify="left", wraplength=940, text=(
             "나이스 '학급담임 → 출결관리 → 일일출결관리(담임용)' 화면을 띄워 두세요.\n"
             "[명단 불러오기]는 날짜를 넣고 조회한 뒤 번호·성명과 «현재 출결 상태»까지 읽어옵니다. "
             "예외로 지정한 학생만 입력되고, 나머지는 손대지 않습니다.\n"
-            "조퇴·지각은 교시를 반드시 고르세요 — 교시가 빈 줄이 하나라도 있으면 "
-            "나이스가 그날 저장을 통째로 거부해서 다른 학생까지 안 들어갑니다."
+            "조퇴는 '몇 교시부터' 빠졌는지, 지각은 '몇 교시까지' 빠졌는지, 결과는 빠진 교시 처음~끝을 고르세요 "
+            "(교시가 빈 조퇴·지각이 하나라도 있으면 나이스가 그날 저장을 통째로 거부합니다).\n"
+            "문제 있는 학생이 없는 날은 예외 지정 없이 [출결마감]만 누르면 됩니다."
         )).pack(anchor="w", pady=(0, 8))
 
         ctl = ttk.Frame(frm); ctl.pack(fill="x")
@@ -5062,26 +5422,59 @@ class ConsoleApp:
         self.ex_jong = tk.StringVar(value="결석")
         ttk.Combobox(ex, textvariable=self.ex_jong, state="readonly", width=8,
                      values=["지각", "조퇴", "결석", "결과"]).grid(row=0, column=5, padx=4)
-        ttk.Label(ex, text="교시").grid(row=0, column=6)
-        self.ex_gyosi = tk.StringVar(value="")
-        ttk.Combobox(ex, textvariable=self.ex_gyosi, state="readonly", width=7,
-                     values=self.GYOSI_CHOICES).grid(row=0, column=7, padx=4)
+        gy = ttk.Frame(ex); gy.grid(row=0, column=6, columnspan=2, padx=4)
+        ttk.Label(gy, text="교시").pack(side="left")
+        self.ex_gfrom = tk.StringVar(value="")
+        self.ex_gto = tk.StringVar(value="")
+        self.ex_gfrom_cb = ttk.Combobox(gy, textvariable=self.ex_gfrom, state="disabled", width=6,
+                                        values=self.GYOSI_CHOICES)
+        self.ex_gfrom_cb.pack(side="left", padx=(4, 1))
+        ttk.Label(gy, text="~").pack(side="left")
+        self.ex_gto_cb = ttk.Combobox(gy, textvariable=self.ex_gto, state="disabled", width=6,
+                                      values=self.GYOSI_CHOICES)
+        self.ex_gto_cb.pack(side="left", padx=(1, 0))
         ttk.Label(ex, text="사유").grid(row=0, column=8)
         self.ex_reason = tk.StringVar()
         ttk.Entry(ex, textvariable=self.ex_reason, width=20).grid(row=0, column=9, padx=4)
         ttk.Button(ex, text="예외 지정", command=self.attendance_set_exception).grid(row=0, column=10, padx=6)
         ttk.Button(ex, text="예외 해제", command=self.attendance_clear_exception).grid(row=0, column=11, padx=2)
-        ttk.Label(ex, foreground="#777", text="※ 조퇴·지각만 교시가 필요합니다 (결석·결과는 비워두세요)").grid(
+        self.ex_hint = tk.StringVar()
+        ttk.Label(ex, foreground="#777", textvariable=self.ex_hint).grid(
             row=1, column=0, columnspan=12, sticky="w", pady=(4, 0))
+        self.ex_jong.trace_add("write", lambda *_: self._att_jong_changed())
+        self._att_jong_changed()
         # 표에서 행 클릭 시 번호 자동 입력
         self.att_tree.bind("<<TreeviewSelect>>", self._att_pick_row)
 
         btm = ttk.Frame(frm); btm.pack(fill="x", pady=(8, 0))
         ttk.Button(btm, text="미리보기", command=self.attendance_preview).pack(side="left", padx=3)
-        self.att_apply_btn = ttk.Button(btm, text="나이스에 입력", command=self.attendance_apply)
+        self.att_apply_btn = ttk.Button(btm, text="① 나이스에 입력", command=self.attendance_apply)
         self.att_apply_btn.pack(side="left", padx=3)
-        ttk.Label(btm, text="※ 마감(확정)은 나이스에서 직접 '출결마감' → '확인' 하세요.",
+        self.att_save_btn = ttk.Button(btm, text="② 저장", command=self.attendance_save_only)
+        self.att_save_btn.pack(side="left", padx=3)
+        self.att_close_btn = ttk.Button(btm, text="③ 출결마감", command=self.attendance_close)
+        self.att_close_btn.pack(side="left", padx=3)
+        ttk.Label(btm, text="※ ②③은 누를 때마다 다시 묻습니다. 마감 뒤 고칠 일이 생기면 나이스에서 [마감취소].",
                   foreground="#a33").pack(side="left", padx=10)
+
+    ATT_HINT = {
+        "결석": "결석은 교시를 고르지 않습니다.",
+        "지각": "지각: 오른쪽 칸에 '몇 교시까지' 빠졌는지 (조회만 늦었으면 '조회'). 나이스에서 그 교시 칸 하나를 누르면 앞쪽이 채워집니다.",
+        "조퇴": "조퇴: 왼쪽 칸에 '몇 교시부터' 빠졌는지. 나이스에서 그 교시 칸 하나를 누르면 뒤쪽이 채워집니다.",
+        "결과": "결과: 빠진 교시 처음 ~ 끝 (한 교시면 왼쪽만). 그 사이 교시 칸을 하나씩 누릅니다.",
+    }
+
+    def _att_jong_changed(self):
+        j = self.ex_jong.get()
+        self.ex_gfrom_cb.configure(state="readonly" if j in ("조퇴", "결과") else "disabled")
+        self.ex_gto_cb.configure(state="readonly" if j in ("지각", "결과") else "disabled")
+        if j in ("결석",):
+            self.ex_gfrom.set(""); self.ex_gto.set("")
+        elif j == "지각":
+            self.ex_gfrom.set("")
+        elif j == "조퇴":
+            self.ex_gto.set("")
+        self.ex_hint.set("※ " + self.ATT_HINT.get(j, ""))
 
     def _att_pick_row(self, _evt=None):
         sel = self.att_tree.selection()
@@ -5150,8 +5543,12 @@ class ConsoleApp:
                                  values=(r.get("no"), r.get("name"), now or "출석", "", r.get("reason") or ""))
         if rows:
             gyosi = [c for c in self.att_cols if c.endswith("교시")]
-            self.att_load_status.set("명단 {}명 · 이 날 {}".format(
-                len(rows), "~".join([gyosi[0], gyosi[-1]]) if gyosi else "교시 정보 없음"))
+            marks = got.get("marks") or []
+            state = ("🔒 출결마감 완료" if any("일출결마감완료" in m for m in marks)
+                     else "출결마감 전" if marks else "")
+            self.att_load_status.set("명단 {}명 · 이 날 {}{}".format(
+                len(rows), "~".join([gyosi[0], gyosi[-1]]) if gyosi else "교시 정보 없음",
+                "  ·  " + state if state else ""))
         else:
             self.att_load_status.set(
                 "명단을 못 읽음 — '일일출결관리(담임용)' 화면인지 확인 ({})".format(status))
@@ -5167,27 +5564,47 @@ class ConsoleApp:
             return int(label[:-2])
         return None
 
+    def _att_span(self, j, gf, gt):
+        if j == "지각":
+            return " ~" + gt if gt else ""
+        if j == "조퇴":
+            return " " + gf + "~" if gf else ""
+        if j == "결과" and gf:
+            return " " + gf + ("~" + gt if gt and gt != gf else "")
+        return ""
+
     def attendance_set_exception(self):
         no = self.ex_no.get().strip()
         if not no or not self.att_tree.exists(no):
             messagebox.showinfo("안내", "먼저 명단을 불러오고, 표에 있는 번호를 입력(또는 행 클릭)하세요."); return
         g, j = self.ex_gubun.get(), self.ex_jong.get()
-        gy, r = self.ex_gyosi.get().strip(), self.ex_reason.get().strip()
-        if j in ("조퇴", "지각") and not gy:
+        gf, gt, r = self.ex_gfrom.get().strip(), self.ex_gto.get().strip(), self.ex_reason.get().strip()
+        if j == "결석":
+            gf = gt = ""
+        elif j == "지각":
+            gf = ""
+        elif j == "조퇴":
+            gt = ""
+        elif j == "결과" and not gf and gt:
+            gf = gt
+        need = {"지각": gt, "조퇴": gf, "결과": gf}
+        if j in need and not need[j]:
             messagebox.showwarning("교시가 필요합니다",
-                "{}는 교시를 골라야 합니다.\n\n"
-                "교시가 빈 줄이 하나라도 있으면 나이스가 그날 저장을 통째로 거부해서,\n"
-                "같은 날 다른 학생까지 안 들어갑니다.".format(j)); return
-        if j not in ("조퇴", "지각") and gy:
-            gy = ""   # 결석·결과에는 교시가 없다
-        if gy and self.att_cols and gy not in self.att_cols:
-            have = [c for c in self.att_cols if c.endswith("교시")]
-            messagebox.showwarning("없는 교시",
-                "이 날 화면에는 '{}' 칸이 없습니다.\n있는 교시: {}".format(
-                    gy, ", ".join(have) or "없음")); return
-        self.att_exceptions[no] = (g, j, gy, r)
+                "{}\n\n교시가 빈 조퇴·지각이 하나라도 있으면 나이스가 그날 저장을 통째로 거부해서,\n"
+                "같은 날 다른 학생까지 안 들어갑니다.".format(self.ATT_HINT[j])); return
+        if j == "결과" and (gf == "조회" or gt == "조회"):
+            messagebox.showwarning("결과", "결과는 1교시부터 고르세요."); return
+        if j == "결과" and gt and self._att_gyosi_num(gt) < self._att_gyosi_num(gf):
+            gf, gt = gt, gf
+        for gy in (gf, gt):
+            if gy and gy != "조회" and self.att_cols and gy not in self.att_cols:
+                have = [c for c in self.att_cols if c.endswith("교시")]
+                messagebox.showwarning("없는 교시",
+                    "이 날 화면에는 '{}' 칸이 없습니다.\n있는 교시: {}".format(
+                        gy, ", ".join(have) or "없음")); return
+        self.att_exceptions[no] = (g, j, gf, gt, r)
         v = self.att_tree.item(no, "values")
-        self.att_tree.item(no, values=(v[0], v[1], v[2], g + j + (" " + gy if gy else ""), r))
+        self.att_tree.item(no, values=(v[0], v[1], v[2], g + j + self._att_span(j, gf, gt), r))
 
     def attendance_clear_exception(self):
         no = self.ex_no.get().strip()
@@ -5199,12 +5616,13 @@ class ConsoleApp:
     def _att_tasks(self):
         """예외 → 입력 작업 목록."""
         out = []
-        for no, (g, j, gy, r) in self.att_exceptions.items():
+        for no, (g, j, gf, gt, r) in self.att_exceptions.items():
             if not self.att_tree.exists(no):
                 continue
             out.append({"no": no, "name": self.att_tree.item(no, "values")[1],
-                        "gubun": g, "jongryu": j,
-                        "gyosi": self._att_gyosi_num(gy), "reason": r})
+                        "gubun": g, "jongryu": j, "span": self._att_span(j, gf, gt),
+                        "gyosi_from": self._att_gyosi_num(gf), "gyosi_to": self._att_gyosi_num(gt),
+                        "reason": r})
         return out
 
     def attendance_preview(self):
@@ -5215,9 +5633,8 @@ class ConsoleApp:
         lines = ["일자: {}".format(self.att_date.get().strip()),
                  "총 {}명 중 {}명만 입력합니다 (나머지는 건드리지 않음)".format(len(kids), len(tasks)), ""]
         for t in tasks:
-            gy = "" if t["gyosi"] is None else (" 조회" if t["gyosi"] == 0 else " {}교시".format(t["gyosi"]))
             lines.append(" · {}번 {} : {}{}{} ({})".format(
-                t["no"], t["name"], t["gubun"], t["jongryu"], gy, t["reason"] or "사유없음"))
+                t["no"], t["name"], t["gubun"], t["jongryu"], t["span"], t["reason"] or "사유없음"))
         messagebox.showinfo("미리보기", "\n".join(lines))
 
     def attendance_apply(self):
@@ -5232,8 +5649,7 @@ class ConsoleApp:
 
         lines = []
         for t in tasks:
-            gy = "" if t["gyosi"] is None else (" 조회" if t["gyosi"] == 0 else " {}교시".format(t["gyosi"]))
-            lines.append(" · {}번 {} : {}{}{}".format(t["no"], t["name"], t["gubun"], t["jongryu"], gy))
+            lines.append(" · {}번 {} : {}{}{}".format(t["no"], t["name"], t["gubun"], t["jongryu"], t["span"]))
         if not messagebox.askyesno("나이스에 입력할까요?",
                 "{} 화면에 아래 {}명을 입력합니다.\n(저장은 끝난 뒤 다시 물어봅니다)\n\n{}".format(
                     self.att_date.get().strip(), len(tasks), "\n".join(lines))):
@@ -5243,9 +5659,11 @@ class ConsoleApp:
         self.log("[{}] 출결 입력 시작 — {}명".format(datetime.now().strftime("%H:%M:%S"), len(tasks)))
         match = self.cfg.get("attendance", {}).get("match", "sen.neis.go.kr")
 
+        date8 = self.att_date.get().strip()
+
         def work():
             res, status = do_write_attendance(
-                self._port(), match, tasks, logf=lambda s: self.ui_post("log", s))
+                self._port(), match, tasks, logf=lambda s: self.ui_post("log", s), date8=date8)
             self.ui_post("attwrite", {"res": res, "status": status})
         threading.Thread(target=work, daemon=True).start()
 
@@ -5261,6 +5679,8 @@ class ConsoleApp:
         msg = ["화면에 넣은 학생 {}명".format(len(done))]
         for d in done:
             msg.append("  ✅ {} : {}".format(d["name"], d["what"]))
+            if d.get("shown"):
+                msg.append("       나이스 표시: {}".format(d["shown"]))
         if fail:
             msg.append("")
             msg.append("못 넣은 학생 {}명 — 나이스에서 직접 넣으세요".format(len(fail)))
@@ -5274,12 +5694,22 @@ class ConsoleApp:
             messagebox.showwarning("입력 결과", "\n".join(msg)); return
 
         msg.append("")
-        msg.append("아직 «화면에만» 들어가 있습니다. 지금 저장할까요?")
-        msg.append("(아니오를 누르면 나이스 화면에서 직접 확인하고 저장하시면 됩니다)")
+        msg.append("아직 «화면에만» 들어가 있습니다. 나이스 화면에서 교시 표시를 한 번 보고, 지금 저장할까요?")
+        msg.append("(아니오를 누르면 나중에 [② 저장]을 누르거나 나이스에서 직접 저장하시면 됩니다)")
         if not messagebox.askyesno("저장할까요?", "\n".join(msg)):
             self.log("  · 저장은 하지 않았습니다 (화면에만 입력됨)")
             return
+        self._att_do_save()
 
+    def attendance_save_only(self):
+        if not HAS_WS:
+            messagebox.showerror("오류", "websocket-client가 필요합니다."); return
+        if not messagebox.askyesno("저장할까요?",
+                "나이스 출결 화면의 [저장]을 누릅니다.\n(지금 화면에 들어가 있는 내용이 저장됩니다)"):
+            return
+        self._att_do_save()
+
+    def _att_do_save(self):
         match = self.cfg.get("attendance", {}).get("match", "sen.neis.go.kr")
 
         def work():
@@ -5289,11 +5719,60 @@ class ConsoleApp:
 
     def _show_attsave(self, payload):
         if payload.get("ok"):
-            messagebox.showinfo("저장 완료",
-                "나이스가 저장을 확인했습니다.\n\n{}\n\n"
-                "마감(확정)은 나이스에서 직접 '출결마감' → '확인' 하세요.".format(payload.get("why", "")))
+            if messagebox.askyesno("저장 완료 — 출결마감도 할까요?",
+                    "나이스가 저장을 확인했습니다.\n\n{}\n\n"
+                    "이어서 {} 출결마감까지 할까요?\n(아니오: 나중에 [③ 출결마감]을 누르면 됩니다)".format(
+                        payload.get("why", ""), self._att_day_label())):
+                self._att_do_close()
         else:
             messagebox.showwarning("저장을 확인하지 못했습니다",
+                "{}\n\n나이스 화면을 직접 보고 확인해 주세요. (출결마감은 하지 않았습니다)".format(payload.get("why", "")))
+
+    def _att_day_label(self):
+        d = self.att_date.get().strip()
+        try:
+            dt = datetime.strptime(d, "%Y%m%d")
+            return "{}월 {}일({})".format(dt.month, dt.day, "월화수목금토일"[dt.weekday()])
+        except Exception:
+            return d
+
+    def attendance_close(self):
+        """[③ 출결마감] — 그날 출결을 마감한다. 예외가 없는 날은 이것만 누르면 된다."""
+        if not HAS_WS:
+            messagebox.showerror("오류", "websocket-client가 필요합니다."); return
+        d = self.att_date.get().strip()
+        if not (d.isdigit() and len(d) == 8):
+            messagebox.showinfo("안내", "일자를 YYYYMMDD 8자리로 넣고 [명단 불러오기]부터 하세요."); return
+        pend = [t for t in self._att_tasks()]
+        warn = ""
+        if pend:
+            warn = ("\n\n⚠ 콘솔에 예외 {}명이 지정돼 있습니다. [① 나이스에 입력]→[② 저장]을 먼저 했는지 확인하세요.\n"
+                    "(입력·저장 안 한 예외는 마감에 들어가지 않습니다)".format(len(pend)))
+        if not messagebox.askyesno("출결마감할까요?",
+                "나이스 일일출결관리 화면의 [출결마감]을 누릅니다.\n\n"
+                "날짜: {}\n나이스 화면 날짜가 이 날과 다르면 누르지 않고 멈춥니다.{}\n\n"
+                "마감 뒤에 고칠 일이 생기면 나이스에서 [마감취소]를 누르면 됩니다.".format(self._att_day_label(), warn)):
+            return
+        self._att_do_close()
+
+    def _att_do_close(self):
+        match = self.cfg.get("attendance", {}).get("match", "sen.neis.go.kr")
+        date8 = self.att_date.get().strip()
+        self.att_close_btn.state(["disabled"])
+        self.log("[{}] 출결마감 시작 — {}".format(datetime.now().strftime("%H:%M:%S"), date8))
+
+        def work():
+            ok, why = do_close_attendance(self._port(), match, date8, logf=lambda s: self.ui_post("log", s))
+            self.ui_post("attclose", {"ok": ok, "why": why})
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_attclose(self, payload):
+        self.att_close_btn.state(["!disabled"])
+        if payload.get("ok"):
+            self.att_load_status.set((self.att_load_status.get().split("  ·  출결마감")[0]) + "  ·  🔒 출결마감 완료")
+            messagebox.showinfo("출결마감 완료", payload.get("why", ""))
+        else:
+            messagebox.showwarning("출결마감을 확인하지 못했습니다",
                 "{}\n\n나이스 화면을 직접 보고 확인해 주세요.".format(payload.get("why", "")))
 
     # ===================== 컴시간 시간표 (로컬 캐시 읽기) =====================
@@ -6261,6 +6740,10 @@ class ConsoleApp:
                     self._show_attdiag(payload)
                 elif kind == "attwrite":
                     self._show_attwrite(payload)
+                elif kind == "bokmu":
+                    self._show_bokmu(payload)
+                elif kind == "attclose":
+                    self._show_attclose(payload)
                 elif kind == "attsave":
                     self._show_attsave(payload)
                 elif kind == "perf":
