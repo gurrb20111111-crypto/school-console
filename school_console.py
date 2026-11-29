@@ -60,6 +60,18 @@ except Exception:
     HAS_BOKMU = False
 
 try:
+    import todo_finder  # 쿨메신저 → 날짜 적힌 할 일 → 바탕화면 캘린더(DesktopCal)
+    HAS_TODO = True
+except Exception:
+    HAS_TODO = False
+
+try:
+    import text_print  # 알림장 출력 — 윈도우 프린터로 바로 인쇄(ctypes GDI, 대화상자 없음)
+    HAS_PRINT = True
+except Exception:
+    HAS_PRINT = False
+
+try:
     import pymysql  # pip install pymysql — 알림장 전달사항을 학교 MySQL에서 직접 읽기(순수 파이썬)
     HAS_PYMYSQL = True
 except Exception:
@@ -1589,13 +1601,68 @@ def do_read_roster(port, match="sen.neis.go.kr"):
         cdp.close()
 
 
+# 나이스 메뉴 글자(a 태그, 2026-11-30 실측): 위 '학급담임 0단계 메뉴항목' → 펼친 메뉴 '출결관리 2단계'
+#  → 왼쪽 '출결관리 2단계 메뉴항목'(폴더) 아래 '출결관리 3단계' = 일일출결관리(담임용)가 오늘 날짜로 열림
+ATT_MENU_JS = r"""
+(function(want){
+  function vis(e){ var r=e.getBoundingClientRect(); return r.width>2 && r.height>2 && e.getClientRects().length; }
+  var as = document.querySelectorAll('a'), hit = null;
+  for(var i=0;i<as.length && !hit;i++){
+    if(!vis(as[i])) continue;
+    var t = (as[i].getAttribute('aria-label') || as[i].innerText || '').replace(/\s+/g,' ').trim();
+    if(t === want || t.indexOf(want + ' ') === 0 && want.indexOf('0단계') > 0) hit = as[i];
+  }
+  if(!hit) return '';
+  hit.scrollIntoView({block:'center'});
+  var r = hit.getBoundingClientRect();
+  return JSON.stringify({x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2)});
+})(%s)
+"""
+
+
+def _att_open_screen(cdp, say=None):
+    """일일출결관리 그리드가 없으면 나이스 메뉴로 연다(메뉴 이동만, 기록 변경 없음). → True/False"""
+    if cdp.eval_value("__sc.hasGrid()") == "1":
+        return True
+    try:
+        cdp.send("Page.bringToFront")                      # 숨은 탭에선 메뉴 팝업이 안 그려진다
+        time.sleep(0.6)
+    except Exception:
+        pass
+    steps = ["출결관리 3단계", "일일출결관리(담임용)", "출결관리 2단계 메뉴항목", "출결관리 2단계", "학급담임 0단계 메뉴항목"]
+    for _round in range(4):
+        for want in steps:
+            raw = cdp.eval_value(ATT_MENU_JS % json.dumps(want, ensure_ascii=False))
+            if not raw:
+                continue
+            pos = json.loads(raw)
+            cdp.trusted_click(pos["x"], pos["y"])
+            if say:
+                say("  · 나이스 메뉴: " + want)
+            if want in ("출결관리 3단계", "일일출결관리(담임용)"):
+                for _ in range(20):
+                    time.sleep(0.7)
+                    cdp.eval_value(NEIS_HELPER_JS)
+                    if cdp.eval_value("__sc.hasGrid()") == "1":
+                        time.sleep(0.8)
+                        return True
+            else:
+                time.sleep(1.2)
+            break
+        else:
+            return False
+    return cdp.eval_value("__sc.hasGrid()") == "1"
+
+
 def do_load_roster_by_date(port, date8, match="sen.neis.go.kr"):
     """날짜(YYYYMMDD)를 넣고 조회한 뒤 명단을 읽는다. 조회는 기록 변경이 아니다.
-       (dict, status) — dict = {cols: [...], rows: [...]}"""
+       출결 화면이 안 열려 있으면 메뉴로 연다. (dict, status) — dict = {cols: [...], rows: [...]}"""
     cdp, st = _att_open(port, match)
     if not cdp:
         return None, st
     try:
+        if not _att_open_screen(cdp):
+            return None, "나이스 '학급담임 → 학적 → 출결관리' 화면을 열지 못했습니다 — 한 번 직접 열어 주세요"
         err = _neis_goto_date(cdp, date8)
         if err:
             return None, err
@@ -1784,7 +1851,7 @@ def do_write_attendance(port, match, tasks, logf=None, date8=None):
                 elif clicks:
                     span = " " + (clicks[0] if len(clicks) == 1 else "{}~{}".format(clicks[0], clicks[-1]))
                 label = "{}{}{}".format(gubun, jong, span)
-                done.append({"name": who, "what": label, "shown": shown})
+                done.append({"name": who, "what": label, "shown": shown, "cols": clicks})
                 say("  ✅ {} : {}{}".format(who, label, "  → 나이스 표시: " + shown if shown else ""))
             except Exception as e:
                 why = str(e)
@@ -1945,6 +2012,50 @@ def do_close_attendance(port, match, date8, logf=None):
         return False, str(e)
     finally:
         cdp.close()
+
+
+def do_attendance_oneshot(port, match, date8, tasks, logf=None):
+    """[출결 마감하기] 한 번에: 그날 화면 조회 → (예외 학생 입력 → 나이스 표시 확인 → 저장) → 출결마감.
+       한 단계라도 실패하거나, 교시를 넣었는데 나이스 표시에 그 교시가 안 보이면 '저장 전에' 멈춘다.
+       → {"stage": 멈춘/끝난 단계, "ok": bool, "msg": str, "write": 입력 결과}"""
+    def say(t):
+        if logf:
+            logf(t)
+
+    # 0) 그날 화면 (조회는 기록 변경이 아니다)
+    got, st = do_load_roster_by_date(port, date8, match)
+    if not got:
+        return {"stage": "조회", "ok": False, "msg": st}
+    say("  · {} 화면 조회 — {}명, {}".format(date8, len(got.get("rows") or []), ", ".join(got.get("marks") or []) or "-"))
+    if any("일출결마감완료" in m for m in (got.get("marks") or [])):
+        return {"stage": "끝", "ok": True, "msg": "이미 마감된 날입니다 (☞ 일출결마감완료) — 고칠 일이 있으면 나이스에서 [마감취소] 후 다시 하세요"}
+
+    res = None
+    if tasks:
+        # 1) 입력
+        res, st = do_write_attendance(port, match, tasks, logf=logf, date8=date8)
+        if not res:
+            return {"stage": "입력", "ok": False, "msg": st}
+        if res.get("fail") or st != "ok":
+            return {"stage": "입력", "ok": False, "write": res,
+                    "msg": "입력에서 막힌 학생이 있어 저장·마감은 하지 않았습니다" + ("" if st == "ok" else " ({})".format(st))}
+        # 2) 나이스가 교시를 실제로 표시했는지 (조퇴·지각·결과)
+        bad = []
+        for d in res.get("done") or []:
+            shown = d.get("shown") or ""
+            miss = [c for c in (d.get("cols") or []) if (c + ":") not in shown]
+            if miss:
+                bad.append("{} ({} 표시 없음)".format(d["name"], ", ".join(miss)))
+        if bad:
+            return {"stage": "확인", "ok": False, "write": res,
+                    "msg": "나이스 화면에 교시 표시가 안 보이는 학생이 있어 저장 전에 멈췄습니다: " + "; ".join(bad)}
+        # 3) 저장
+        ok, why = do_save_attendance(port, match, logf=logf)
+        if not ok:
+            return {"stage": "저장", "ok": False, "write": res, "msg": "저장을 확인하지 못해 마감은 하지 않았습니다 — " + why}
+    # 4) 출결마감
+    ok, why = do_close_attendance(port, match, date8, logf=logf)
+    return {"stage": "마감", "ok": ok, "write": res, "msg": why}
 
 
 def do_click_xy(port, match, x, y):
@@ -3526,6 +3637,7 @@ class ConsoleApp:
         self.tab_dday = ttk.Frame(container, padding=12)
         self.tab_meal = ttk.Frame(container, padding=12)
         self.tab_alim = ttk.Frame(container, padding=12)
+        self.tab_todo = ttk.Frame(container, padding=12)
         self.tab_comci = ttk.Frame(container, padding=12)
         self.tab_call = ttk.Frame(container, padding=12)
         self.tab_set = ttk.Frame(container, padding=12)
@@ -3537,6 +3649,7 @@ class ConsoleApp:
             ("기안 도우미",    self.tab_gian,  "#d35400", "#f8e1d0"),
             ("컴시간 시간표",  self.tab_comci, "#8e44ad", "#ecdff3"),
             ("알림장",         self.tab_alim,  "#3f8f4f", "#d8ecdb"),
+            ("할 일 찾기",     self.tab_todo,  "#1f6f9f", "#d6e8f3"),
             ("급식·일정",      self.tab_meal,  "#c0693a", "#f4e0d3"),
             ("교실 호출",      self.tab_call,  "#c0392b", "#f6dcd8"),
             ("나이스 업무",    self.tab_naeis, "#7b5ea7", "#e6dff0"),
@@ -3568,6 +3681,7 @@ class ConsoleApp:
         self._build_dday()
         self._build_meal()
         self._build_alim()
+        self._build_todo()
         self._build_comci()
         self._build_call()
         self._build_settings()
@@ -4875,7 +4989,9 @@ class ConsoleApp:
         ttk.Entry(top, textvariable=self.alim_date, width=10).pack(side="left")
         ttk.Button(top, text="◀", width=2, command=lambda: self._alim_shift(-1)).pack(side="left", padx=(4, 0))
         ttk.Button(top, text="▶", width=2, command=lambda: self._alim_shift(1)).pack(side="left", padx=(0, 2))
-        ttk.Button(top, text="불러오기", command=self.refresh_alim).pack(side="left", padx=8)
+        ttk.Button(top, text="불러오기", command=self.refresh_alim).pack(side="left", padx=(8, 3))
+        self.alim_print_btn = ttk.Button(top, text="🖨 출력", command=self.print_alim)
+        self.alim_print_btn.pack(side="left", padx=(0, 8))
         ttk.Button(top, text="알림장 앱 열기", command=self.open_alim).pack(side="left", padx=3)
         ttk.Button(top, text="본문 복사", command=lambda: self.copy_widget(self.alim_box)).pack(side="left", padx=3)
         self.alim_updated = tk.StringVar(value="")
@@ -4885,8 +5001,332 @@ class ConsoleApp:
             "(알림장 앱이 쓰는 것과 같은 조회 — 학교망 안 또는 EVPN 연결에서만 됩니다.)\n"
             "서버에 닿지 못하면, 실행 중인 알림장 앱 창을 읽어오는 예전 방식으로 자동 전환합니다.")
         ).pack(anchor="w", pady=(6, 4))
+        prow = ttk.Frame(frm); prow.pack(fill="x", pady=(0, 4))
+        ttk.Label(prow, text="프린터").pack(side="left")
+        printers = text_print.list_printers() if HAS_PRINT else []
+        want = self.cfg.get("alim_print", {}).get("printer") or (text_print.default_printer() if HAS_PRINT else "")
+        self.alim_printer = tk.StringVar(value=want if want in printers else (printers[0] if printers else ""))
+        cbp = ttk.Combobox(prow, textvariable=self.alim_printer, state="readonly", width=34, values=printers)
+        cbp.pack(side="left", padx=4)
+        cbp.bind("<<ComboboxSelected>>", lambda e: self._alim_printer_saved())
+        ttk.Label(prow, foreground="#888", text=(
+            "[출력]은 아래 글을 그대로(고친 내용 포함) 이 프린터로 바로 인쇄합니다 — 제목·날짜·쪽 번호가 붙어요.")
+        ).pack(side="left", padx=6)
         self.alim_box = tk.Text(frm, height=22, font=("Malgun Gothic", 10), wrap="word")
         self.alim_box.pack(fill="both", expand=True)
+
+    # ---------- 할 일 찾기 (쿨메신저 → 캘린더) ----------
+    TODO_PERIODS = {"하루": 1, "일주일": 7, "한 달": 31}
+    TODO_LOG = APP_DIR / "todo_added.json"
+
+    def _build_todo(self):
+        frm = self.tab_todo
+        top = ttk.Frame(frm); top.pack(fill="x")
+        ttk.Label(top, text="할 일 찾기", font=("Malgun Gothic", 13, "bold")).pack(side="left")
+        ttk.Label(top, text="쿨메신저 받은 메시지").pack(side="left", padx=(14, 2))
+        self.todo_period = tk.StringVar(value="일주일")
+        ttk.Combobox(top, textvariable=self.todo_period, state="readonly", width=7,
+                     values=list(self.TODO_PERIODS)).pack(side="left")
+        ttk.Label(top, text="치").pack(side="left", padx=(2, 8))
+        self.todo_past = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="지난 날짜도", variable=self.todo_past).pack(side="left")
+        self.todo_who = tk.BooleanVar(value=True)
+        ttk.Checkbutton(top, text="보낸 분 이름 붙이기", variable=self.todo_who).pack(side="left", padx=6)
+        self.todo_find_btn = ttk.Button(top, text="🔎 할 일 찾기", command=self.todo_find)
+        self.todo_find_btn.pack(side="left", padx=8)
+        self.todo_status = tk.StringVar(value="")
+        ttk.Label(top, textvariable=self.todo_status, foreground="#555").pack(side="left", padx=6)
+        ttk.Label(frm, foreground="#777", justify="left", wraplength=1100, text=(
+            "쿨메신저가 PC에 저장해 둔 받은 메시지를 읽어(읽기만), 날짜가 적힌 줄을 할 일로 뽑습니다 — '12월 11일(금)까지', '11.27.(목)', "
+            "'2026. 12. 8.', '내일', '다음 주 수요일' 등. 모두 이 PC 안에서 처리하고 밖으로 보내지 않습니다.\n"
+            "☑ 칸을 눌러 넣을 것만 고르고, 할 일 글은 두 번 눌러 고친 뒤 [캘린더에 넣기]. 바탕화면 캘린더의 그날 칸에 한 줄씩 들어가고, "
+            "넣은 것은 아래 기록에 남아 다시 찾아도 '넣음'으로 표시됩니다(두 번 안 넣음).")).pack(anchor="w", pady=(6, 4))
+
+        cols = ("pick", "date", "text", "who", "recv")
+        self.todo_tree = ttk.Treeview(frm, columns=cols, show="headings", height=12, selectmode="browse")
+        for c, t, w, a in (("pick", "넣기", 48, "center"), ("date", "날짜", 92, "center"), ("text", "할 일 (두 번 눌러 고치기)", 640, "w"),
+                           ("who", "보낸 분", 80, "center"), ("recv", "받은 날", 80, "center")):
+            self.todo_tree.heading(c, text=t)
+            self.todo_tree.column(c, width=w, anchor=a, stretch=(c == "text"))
+        self.todo_tree.tag_configure("done", foreground="#999")
+        self.todo_tree.tag_configure("dead", foreground="#b03030")
+        self.todo_tree.pack(fill="both", expand=True)
+        self.todo_tree.bind("<Button-1>", self._todo_click)
+        self.todo_tree.bind("<Double-1>", self._todo_edit)
+        self.todo_tree.bind("<<TreeviewSelect>>", self._todo_show_src)
+        self.todo_src = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=self.todo_src, foreground="#555", wraplength=1100, justify="left").pack(anchor="w", pady=(3, 0))
+
+        btn = ttk.Frame(frm); btn.pack(fill="x", pady=6)
+        ttk.Button(btn, text="전체 고르기", command=lambda: self._todo_pick_all(True)).pack(side="left")
+        ttk.Button(btn, text="전체 빼기", command=lambda: self._todo_pick_all(False)).pack(side="left", padx=4)
+        ttk.Button(btn, text="마감·제출만", command=self._todo_pick_dead).pack(side="left")
+        self.todo_add_btn = tk.Button(btn, text="📅 고른 것 캘린더에 넣기", command=self.todo_add, bg="#1f6f9f", fg="white",
+                                      activebackground="#185a82", activeforeground="white", relief="flat",
+                                      font=("Malgun Gothic", 10, "bold"), padx=12, pady=3, cursor="hand2")
+        self.todo_add_btn.pack(side="left", padx=12)
+        ttk.Button(btn, text="↩ 방금 넣은 것 되돌리기", command=self.todo_undo).pack(side="left")
+        ttk.Button(btn, text="캘린더 연결 설정 붙여넣기", command=self.todo_paste_token).pack(side="right")
+
+        lf = ttk.LabelFrame(frm, text="캘린더에 넣은 기록 (최근 것 위)", padding=4)
+        lf.pack(fill="x")
+        self.todo_logbox = tk.Text(lf, height=6, font=("Malgun Gothic", 9), wrap="none")
+        self.todo_logbox.pack(fill="x")
+        self.todo_rows = {}          # iid → {date, text, sender, key, line, pick, done, deadline}
+        self._todo_log_refresh()
+
+    def _todo_log(self):
+        return todo_finder.load_log(str(self.TODO_LOG)) if HAS_TODO else []
+
+    def _todo_log_refresh(self):
+        rows = [r for r in self._todo_log()][-200:][::-1]
+        self.todo_logbox.delete("1.0", "end")
+        if not rows:
+            self.todo_logbox.insert("end", "(아직 넣은 것 없음)")
+            return
+        for r in rows:
+            d = datetime.strptime(r["date"], "%Y-%m-%d")
+            self.todo_logbox.insert("end", "{}  →  {}/{}({})  {}{}\n".format(
+                r.get("added", "")[5:16].replace("-", "/"), d.month, d.day, "월화수목금토일"[d.weekday()],
+                r.get("text", ""), "   [되돌림]" if r.get("undone") else ""))
+
+    def _todo_token(self):
+        return (self.cfg.get("todo", {}) or {}).get("dcal_token", "")
+
+    def todo_paste_token(self):
+        """캘린더 'AI 작업 플랫폼 > 연결 설정 복사'를 누른 뒤 이 버튼 — 클립보드에서 전용 자격 증명만 꺼내 이 PC 설정에 저장."""
+        try:
+            text = self.root.clipboard_get()
+        except Exception:
+            text = ""
+        tok = todo_finder.token_from_config_text(text) if HAS_TODO else ""
+        if not tok:
+            messagebox.showinfo("캘린더 연결", "클립보드에서 연결 설정을 못 찾았습니다.\n\n바탕화면 캘린더 메뉴 → 'AI 작업 플랫폼' → "
+                                "[설정 복사]를 누른 뒤 이 버튼을 다시 누르세요."); return
+        self.cfg.setdefault("todo", {})["dcal_token"] = tok
+        save_config(self.cfg)
+        try:
+            self.root.clipboard_clear()                  # 자격 증명이 클립보드에 남지 않게
+        except Exception:
+            pass
+        messagebox.showinfo("캘린더 연결", "연결 설정을 저장했습니다(이 PC 설정 파일에만). 클립보드는 비웠습니다.")
+
+    def todo_find(self):
+        if not HAS_TODO:
+            messagebox.showerror("오류", "todo_finder.py가 필요합니다."); return
+        days = self.TODO_PERIODS.get(self.todo_period.get(), 7)
+        past = bool(self.todo_past.get())
+        self.todo_find_btn.state(["disabled"])
+        self.todo_status.set("쿨메신저 메시지 읽는 중…")
+
+        def work():
+            try:
+                msgs = todo_finder.read_messages(days)
+                todos = todo_finder.find_todos(msgs, include_past=past)
+                self.ui_post("todo_found", {"todos": todos, "n": len(msgs), "days": days})
+            except Exception as e:
+                self.ui_post("todo_found", {"err": str(e)})
+        threading.Thread(target=work, daemon=True).start()
+
+    TODO_MARK = "✉ "        # 콘솔이 넣은 줄 표시 (선생님이 직접 쓴 줄과 구분)
+
+    def _todo_line(self, r):
+        t = self.TODO_MARK + r["text"].strip()
+        if self.todo_who.get() and r.get("sender") and r["sender"] not in t:
+            t += " ({})".format(r["sender"])
+        return t
+
+    def _show_todo_found(self, p):
+        self.todo_find_btn.state(["!disabled"])
+        if p.get("err"):
+            self.todo_status.set("못 읽음 — " + p["err"]); return
+        log = self._todo_log()
+        self.todo_tree.delete(*self.todo_tree.get_children())
+        self.todo_rows = {}
+        for i, r in enumerate(p["todos"]):
+            r = dict(r)
+            r["line_text"] = self._todo_line(r)
+            r["done"] = todo_finder.already(log, r["date"], r["line_text"])
+            r["pick"] = not r["done"]
+            iid = str(i)
+            self.todo_rows[iid] = r
+            self.todo_tree.insert("", "end", iid=iid, values=self._todo_vals(r),
+                                  tags=("done",) if r["done"] else (("dead",) if r["deadline"] else ()))
+        new = sum(1 for r in self.todo_rows.values() if not r["done"])
+        self.todo_status.set("메시지 {}건에서 할 일 {}건 (새로 넣을 것 {}건)".format(p["n"], len(self.todo_rows), new))
+        self.log("[{}] 할 일 찾기 — 최근 {}일 메시지 {}건 → 후보 {}건".format(
+            datetime.now().strftime("%H:%M:%S"), p["days"], p["n"], len(self.todo_rows)))
+
+    def _todo_vals(self, r):
+        d = r["date"]
+        return ("넣음" if r["done"] else ("☑" if r["pick"] else "☐"),
+                "{}/{}({})".format(d.month, d.day, "월화수목금토일"[d.weekday()]),
+                r["line_text"], r.get("sender", ""), r["when"].strftime("%m/%d"))
+
+    def _todo_click(self, e):
+        if self.todo_tree.identify_region(e.x, e.y) != "cell" or self.todo_tree.identify_column(e.x) != "#1":
+            return
+        iid = self.todo_tree.identify_row(e.y)
+        r = self.todo_rows.get(iid)
+        if not r or r["done"]:
+            return
+        r["pick"] = not r["pick"]
+        self.todo_tree.item(iid, values=self._todo_vals(r))
+
+    def _todo_edit(self, e):
+        iid = self.todo_tree.identify_row(e.y)
+        r = self.todo_rows.get(iid)
+        if not r or self.todo_tree.identify_column(e.x) == "#1":
+            return
+        new = simpledialog.askstring("할 일 고치기", "캘린더에 들어갈 글 (한 줄)", initialvalue=r["line_text"], parent=self.root)
+        if new and new.strip():
+            new = " ".join(new.split())
+            r["line_text"] = new if new.startswith(self.TODO_MARK.strip()) else self.TODO_MARK + new
+            self.todo_tree.item(iid, values=self._todo_vals(r))
+
+    def _todo_show_src(self, _e=None):
+        sel = self.todo_tree.selection()
+        r = self.todo_rows.get(sel[0]) if sel else None
+        self.todo_src.set("원문: {}  — {} {}".format(r["line"], r.get("sender", ""), r["when"].strftime("%m/%d %H:%M")) if r else "")
+
+    def _todo_pick_all(self, on):
+        for iid, r in self.todo_rows.items():
+            if not r["done"]:
+                r["pick"] = on
+                self.todo_tree.item(iid, values=self._todo_vals(r))
+
+    def _todo_pick_dead(self):
+        for iid, r in self.todo_rows.items():
+            if not r["done"]:
+                r["pick"] = bool(r["deadline"])
+                self.todo_tree.item(iid, values=self._todo_vals(r))
+
+    def todo_add(self):
+        picks = [(iid, r) for iid, r in self.todo_rows.items() if r["pick"] and not r["done"]]
+        if not picks:
+            messagebox.showinfo("할 일 찾기", "넣을 할 일을 ☑로 고르세요."); return
+        lines = ["  {}/{}  {}".format(r["date"].month, r["date"].day, r["line_text"]) for _i, r in picks[:25]]
+        if len(picks) > 25:
+            lines.append("  … 외 {}건".format(len(picks) - 25))
+        if not messagebox.askyesno("캘린더에 넣을까요?", "바탕화면 캘린더에 {}건을 넣습니다.\n\n{}".format(len(picks), "\n".join(lines))):
+            return
+        self.todo_add_btn.configure(state="disabled")
+
+        def work():
+            done, fail, batch = [], [], datetime.now().strftime("%Y%m%d%H%M%S")
+            log = self._todo_log()
+            cal = None
+            try:
+                cal = todo_finder.DesktopCal(token=self._todo_token())
+                for iid, r in picks:
+                    if todo_finder.already(log, r["date"], r["line_text"]):
+                        done.append(iid); continue
+                    try:
+                        cal.append(r["date"], r["line_text"])
+                        log.append({"date": r["date"].isoformat(), "text": r["line_text"], "sender": r.get("sender", ""),
+                                    "msg": r.get("key", ""), "added": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                    "batch": batch})
+                        done.append(iid)
+                    except todo_finder.CalError as e:
+                        fail.append((r, str(e)))
+                        if "AI" in str(e) or "켜 주세요" in str(e):
+                            break
+            except Exception as e:
+                fail.append((None, str(e)))
+            finally:
+                if cal:
+                    cal.close()
+                todo_finder.save_log(str(self.TODO_LOG), log)
+            self.ui_post("todo_added", {"done": done, "fail": fail})
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_todo_added(self, p):
+        self.todo_add_btn.configure(state="normal")
+        for iid in p["done"]:
+            r = self.todo_rows.get(iid)
+            if r:
+                r["done"], r["pick"] = True, False
+                self.todo_tree.item(iid, values=self._todo_vals(r), tags=("done",))
+        self._todo_log_refresh()
+        msg = "캘린더에 {}건 넣었습니다.".format(len(p["done"]))
+        self.log("[{}] 할 일 → 캘린더 {}건{}".format(datetime.now().strftime("%H:%M:%S"), len(p["done"]),
+                                                  " (실패 {}건)".format(len(p["fail"])) if p["fail"] else ""))
+        if p["fail"]:
+            why = p["fail"][0][1]
+            messagebox.showwarning("일부 못 넣음", "{}\n\n못 넣음 {}건 — {}".format(msg, len(p["fail"]), why))
+        else:
+            self.todo_status.set(msg)
+
+    def todo_undo(self):
+        log = self._todo_log()
+        live = [r for r in log if not r.get("undone")]
+        if not live:
+            messagebox.showinfo("되돌리기", "되돌릴 기록이 없습니다."); return
+        batch = live[-1].get("batch")
+        rows = [r for r in live if r.get("batch") == batch]
+        if not messagebox.askyesno("방금 넣은 것 되돌리기", "마지막에 넣은 {}건을 캘린더에서 지웁니다.\n\n{}".format(
+                len(rows), "\n".join("  {}  {}".format(r["date"][5:], r["text"]) for r in rows[:20]))):
+            return
+
+        def work():
+            n, miss = 0, 0
+            cal = None
+            try:
+                cal = todo_finder.DesktopCal(token=self._todo_token())
+                for r in rows:
+                    d = datetime.strptime(r["date"], "%Y-%m-%d").date()
+                    if cal.delete_text(d, r["text"]):
+                        n += 1
+                    else:
+                        miss += 1
+                    r["undone"] = True
+                todo_finder.save_log(str(self.TODO_LOG), log)
+                msg = "{}건 지웠습니다.{}".format(n, " ({}건은 캘린더에서 이미 없어졌거나 고쳐져 있어 그대로 둠)".format(miss) if miss else "")
+            except Exception as e:
+                msg = "되돌리지 못했습니다 — {}".format(e)
+            finally:
+                if cal:
+                    cal.close()
+            self.ui_post("todo_undone", {"msg": msg})
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_todo_undone(self, p):
+        self._todo_log_refresh()
+        self.log("[{}] 할 일 되돌리기 — {}".format(datetime.now().strftime("%H:%M:%S"), p["msg"]))
+        messagebox.showinfo("되돌리기", p["msg"])
+        if self.todo_rows:
+            self.todo_find()
+
+    def _alim_printer_saved(self):
+        self.cfg.setdefault("alim_print", {})["printer"] = self.alim_printer.get()
+        save_config(self.cfg)
+
+    def print_alim(self):
+        """알림장 글을 고른 프린터로 바로 인쇄 (대화상자 없음)."""
+        if not HAS_PRINT:
+            messagebox.showerror("오류", "text_print.py가 필요합니다."); return
+        body = self.alim_box.get("1.0", "end").strip()
+        not_text = ("읽는 중", "이 날(", "서버에 닿지", "앱 창에서 본문", "읽기 실패", "이 기능은", "pymysql")
+        if not body or body.startswith(not_text):
+            messagebox.showinfo("알림장 출력", "출력할 전달사항이 없습니다. 먼저 [불러오기]를 누르세요."); return
+        printer = self.alim_printer.get().strip()
+        try:
+            d = datetime.strptime(self.alim_date.get().strip(), "%Y%m%d")
+            sub = "{}년 {}월 {}일({})".format(d.year, d.month, d.day, "월화수목금토일"[d.weekday()])
+        except Exception:
+            sub = self.alim_date.get().strip()
+        self.alim_print_btn.state(["disabled"])
+
+        def work():
+            try:
+                n = text_print.print_text("알림장 전달사항", body, printer=printer or None, sub=sub)
+                self.ui_post("log", "[{}] 알림장 출력 — {} · {}쪽 → {}".format(
+                    datetime.now().strftime("%H:%M:%S"), sub, n, printer or "기본 프린터"))
+            except Exception as e:
+                self.ui_post("log", "[{}] 알림장 출력 실패 — {}".format(datetime.now().strftime("%H:%M:%S"), e))
+            finally:
+                self.root.after(0, lambda: self.alim_print_btn.state(["!disabled"]))
+        threading.Thread(target=work, daemon=True).start()
 
     def _alim_shift(self, days):
         try:
@@ -5380,7 +5820,7 @@ class ConsoleApp:
 
         ttk.Label(frm, foreground="#b35c00", justify="left", wraplength=940,
                   font=("Malgun Gothic", 11, "bold"), text=(
-            "나이스에 실제로 입력합니다. [저장]과 [출결마감]은 누를 때마다 다시 물어봅니다.")
+            "나이스에 실제로 입력·저장·출결마감합니다. [✅ 출결 마감하기]를 누르면 한 번만 확인하고 끝까지 진행합니다.")
         ).pack(anchor="w", pady=(0, 2))
         ttk.Label(frm, foreground="#666", justify="left", wraplength=940, text=(
             "나이스 '학급담임 → 출결관리 → 일일출결관리(담임용)' 화면을 띄워 두세요.\n"
@@ -5388,7 +5828,7 @@ class ConsoleApp:
             "예외로 지정한 학생만 입력되고, 나머지는 손대지 않습니다.\n"
             "조퇴는 '몇 교시부터' 빠졌는지, 지각은 '몇 교시까지' 빠졌는지, 결과는 빠진 교시 처음~끝을 고르세요 "
             "(교시가 빈 조퇴·지각이 하나라도 있으면 나이스가 그날 저장을 통째로 거부합니다).\n"
-            "문제 있는 학생이 없는 날은 예외 지정 없이 [출결마감]만 누르면 됩니다."
+            "특이사항이 없는 날은 예외 지정 없이 [✅ 출결 마감하기]만 누르면 됩니다(명단 불러오기도 알아서 함)."
         )).pack(anchor="w", pady=(0, 8))
 
         ctl = ttk.Frame(frm); ctl.pack(fill="x")
@@ -5447,15 +5887,78 @@ class ConsoleApp:
         self.att_tree.bind("<<TreeviewSelect>>", self._att_pick_row)
 
         btm = ttk.Frame(frm); btm.pack(fill="x", pady=(8, 0))
-        ttk.Button(btm, text="미리보기", command=self.attendance_preview).pack(side="left", padx=3)
-        self.att_apply_btn = ttk.Button(btm, text="① 나이스에 입력", command=self.attendance_apply)
+        self.att_go_btn = tk.Button(btm, text="✅ 출결 마감하기  (입력 → 저장 → 마감)", command=self.attendance_oneshot,
+                                    bg="#c0504d", fg="white", activebackground="#a33b38", activeforeground="white",
+                                    relief="flat", font=("Malgun Gothic", 11, "bold"), padx=14, pady=5, cursor="hand2")
+        self.att_go_btn.pack(side="left", padx=(3, 10))
+        ttk.Label(btm, foreground="#555", text=(
+            "특이사항 있는 학생만 예외로 지정하고 누르세요. 예외가 없으면 바로 마감합니다.\n"
+            "확인은 한 번만 묻고, 중간에 하나라도 이상하면 저장 전에 멈춥니다. 마감 뒤 고칠 일은 나이스 [마감취소].")
+        ).pack(side="left")
+        step = ttk.Frame(frm); step.pack(fill="x", pady=(6, 0))
+        ttk.Label(step, text="단계별로(문제 생겼을 때):", foreground="#888").pack(side="left")
+        ttk.Button(step, text="미리보기", command=self.attendance_preview).pack(side="left", padx=3)
+        self.att_apply_btn = ttk.Button(step, text="① 입력만", command=self.attendance_apply)
         self.att_apply_btn.pack(side="left", padx=3)
-        self.att_save_btn = ttk.Button(btm, text="② 저장", command=self.attendance_save_only)
+        self.att_save_btn = ttk.Button(step, text="② 저장", command=self.attendance_save_only)
         self.att_save_btn.pack(side="left", padx=3)
-        self.att_close_btn = ttk.Button(btm, text="③ 출결마감", command=self.attendance_close)
+        self.att_close_btn = ttk.Button(step, text="③ 출결마감", command=self.attendance_close)
         self.att_close_btn.pack(side="left", padx=3)
-        ttk.Label(btm, text="※ ②③은 누를 때마다 다시 묻습니다. 마감 뒤 고칠 일이 생기면 나이스에서 [마감취소].",
-                  foreground="#a33").pack(side="left", padx=10)
+
+    def attendance_oneshot(self):
+        """[✅ 출결 마감하기] — 확인 한 번으로 조회 → 입력 → 저장 → 마감."""
+        if not HAS_WS:
+            messagebox.showerror("오류", "websocket-client가 필요합니다."); return
+        d = self.att_date.get().strip()
+        if not (d.isdigit() and len(d) == 8):
+            messagebox.showinfo("안내", "일자를 YYYYMMDD 8자리로 넣으세요."); return
+        tasks = self._att_tasks()
+        if self.att_exceptions and not self.att_tree.get_children():
+            messagebox.showinfo("안내", "명단을 다시 불러온 뒤 예외를 지정하세요."); return
+        if tasks:
+            lines = [" · {}번 {} : {}{}{}{}".format(t["no"], t["name"], t["gubun"], t["jongryu"], t["span"],
+                                                   " ({})".format(t["reason"]) if t["reason"] else "") for t in tasks]
+            body = "특이사항 {}명을 넣고, 나머지는 그대로(출석) 둔 채\n저장 → 출결마감까지 이어서 합니다.\n\n{}".format(
+                len(tasks), "\n".join(lines))
+        else:
+            body = "특이사항 없이 — 모두 그대로(출석) 둔 채 출결마감합니다."
+        if not messagebox.askyesno("{} 출결 마감할까요?".format(self._att_day_label()),
+                body + "\n\n나이스 화면 날짜가 이 날과 다르거나, 입력·저장 중 하나라도 이상하면\n저장·마감 전에 멈추고 알려 드립니다."):
+            return
+        self.att_go_btn.configure(state="disabled", text="⏳ 진행 중…")
+        self.log("[{}] 출결 마감하기 시작 — {} (특이 {}명)".format(datetime.now().strftime("%H:%M:%S"), d, len(tasks)))
+        match = self.cfg.get("attendance", {}).get("match", "sen.neis.go.kr")
+
+        def work():
+            try:
+                r = do_attendance_oneshot(self._port(), match, d, tasks, logf=lambda t: self.ui_post("log", t))
+            except Exception as e:
+                r = {"stage": "?", "ok": False, "msg": str(e)}
+            self.ui_post("attoneshot", r)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_attoneshot(self, r):
+        self.att_go_btn.configure(state="normal", text="✅ 출결 마감하기  (입력 → 저장 → 마감)")
+        lines = []
+        w = r.get("write") or {}
+        for x in w.get("done") or []:
+            lines.append("  ✅ {} : {}{}".format(x["name"], x["what"], "  → 나이스: " + x["shown"] if x.get("shown") else ""))
+        for x in w.get("fail") or []:
+            lines.append("  ❌ {} — {}".format(x["name"], x["why"]))
+        if r.get("ok"):
+            if "출결마감 완료" not in self.att_load_status.get():
+                self.att_load_status.set(self.att_load_status.get().split("  ·  출결마감")[0] + "  ·  🔒 출결마감 완료")
+            messagebox.showinfo("출결 마감 완료", "\n".join([r.get("msg", "")] + ([""] + lines if lines else [])))
+        else:
+            tip = {"조회": "나이스 '일일출결관리(담임용)' 화면을 열어 두었는지 보세요.",
+                   "입력": "못 넣은 학생은 나이스에서 직접 넣고 [② 저장]→[③ 출결마감]을 누르거나, 나이스에서 마치세요.",
+                   "확인": "나이스 화면에서 그 학생 교시를 직접 확인·수정한 뒤 [② 저장]→[③ 출결마감]을 누르세요.",
+                   "저장": "나이스 화면을 보고 저장됐는지 확인한 뒤 [③ 출결마감]을 누르세요.",
+                   "마감": "나이스 화면에서 [출결마감]이 됐는지 확인하세요."}.get(r.get("stage"), "")
+            messagebox.showwarning("{} 단계에서 멈춤".format(r.get("stage", "?")),
+                                   "\n".join([r.get("msg", "")] + ([""] + lines if lines else []) + ["", tip]))
+        self.log("[{}] 출결 마감하기 — {} {}".format(datetime.now().strftime("%H:%M:%S"),
+                                                "완료" if r.get("ok") else "멈춤({})".format(r.get("stage")), r.get("msg", "")[:80]))
 
     ATT_HINT = {
         "결석": "결석은 교시를 고르지 않습니다.",
@@ -6742,6 +7245,14 @@ class ConsoleApp:
                     self._show_attwrite(payload)
                 elif kind == "bokmu":
                     self._show_bokmu(payload)
+                elif kind == "todo_found":
+                    self._show_todo_found(payload)
+                elif kind == "todo_added":
+                    self._show_todo_added(payload)
+                elif kind == "todo_undone":
+                    self._show_todo_undone(payload)
+                elif kind == "attoneshot":
+                    self._show_attoneshot(payload)
                 elif kind == "attclose":
                     self._show_attclose(payload)
                 elif kind == "attsave":
