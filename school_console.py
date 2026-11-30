@@ -3109,7 +3109,10 @@ class ReminderWorker(threading.Thread):
 #    - 주차 데이터(dayhour.kim): 학급표와 동일 인코딩. 한 주 블록 = 180*63 = 11340 int32.
 #          index = (주차-1)*11340 + unit*63 + 교시*7 + 요일   (검증: 주차18 == 화면 교환 반영)
 #      교사표는 주차 파일이 커서, 주차별 학급데이터를 '역산'해 교환 반영 교사표를 만든다(검증완료).
-#    - 주차1 월요일 = base 파일 생성주의 월요일(학기 시작). 주차 범위/오늘 주차가 화면과 일치 검증.
+#    - 주차별 월요일 = 주간일자.kim: 주차마다 1452바이트 레코드, 레코드 앞 int16(주차) 다음 double(VB 날짜,
+#      1899-12-30 기준 일수) = 그 주 월요일. (2026-11-30 실측: 1주차 2026-08-17 … 17주차 12-07)
+#      예전엔 '기본시간표 파일 만든 주 = 1주차'로 짐작해서, 기본시간표를 학기 둘째 주에 받은 해엔
+#      주차 이름표가 한 주씩 밀렸다(오늘 변동이 다음 주 이름표에 보임). 파일이 없을 때만 그 짐작을 쓴다.
 # ============================================================
 def find_comci_dir(configured=""):
     """컴시간 알림이 캐시 폴더(...\dat\tmp)를 자동 탐지.
@@ -3402,6 +3405,7 @@ class ComciReader:
         self.unit_lab = {}       # 학급 unit -> 라벨(학년*100+반)
         self.nweeks = 0          # 사용 가능한 주차 수
         self.week1_monday = None # 주차1 월요일(date)
+        self.week_mondays = []   # 주차별 월요일(date) — 주간일자.kim
         self.mtime = None        # 캐시 파일 갱신 시각(datetime)
         self.max_period = 7
 
@@ -3436,16 +3440,45 @@ class ComciReader:
             self.nweeks = (len(self.day) + self.WEEK - 1) // self.WEEK
         except Exception:
             self.day, self.nweeks = [], 0
-        # 주차1 월요일 = 기본시간표 파일이 만들어진 주의 월요일(학기 시작)
-        d0 = self.mtime.date()
-        self.week1_monday = d0 - timedelta(days=d0.weekday())
+        # 주차별 월요일: 주간일자.kim (없으면 기본시간표 파일이 만들어진 주를 1주차로 짐작)
+        self.week_mondays = self._read_week_dates()
+        if self.week_mondays:
+            self.week1_monday = self.week_mondays[0]
+        else:
+            d0 = self.mtime.date()
+            self.week1_monday = d0 - timedelta(days=d0.weekday())
         self._build_class_list()
         self._detect_max_period()
         return self
 
+    REC_WEEKDATE = 1452       # 주간일자.kim 한 주차 레코드 크기
+
+    def _read_week_dates(self):
+        try:
+            b = self._read("주간일자.kim")
+        except Exception:
+            return []
+        out = []
+        for i in range(len(b) // self.REC_WEEKDATE):
+            try:
+                v = struct.unpack_from("<d", b, i * self.REC_WEEKDATE + 2)[0]
+                d = date(1899, 12, 30) + timedelta(days=int(v))
+            except Exception:
+                return []
+            if not (2000 < d.year < 2100):
+                return []
+            out.append(d - timedelta(days=d.weekday()))
+        # 주마다 7일씩 늘어나는지 확인 — 아니면 형식이 다른 것으로 보고 쓰지 않는다
+        if any((out[i + 1] - out[i]).days != 7 for i in range(len(out) - 1)):
+            return []
+        return out
+
     # ---- 주차 ↔ 날짜 ----
     def week_range(self, w):
         """1-based 주차 → (월요일, 토요일) date. 실패 시 (None, None)."""
+        if 1 <= w <= len(self.week_mondays):
+            mon = self.week_mondays[w - 1]
+            return mon, mon + timedelta(days=5)
         if not self.week1_monday:
             return None, None
         mon = self.week1_monday + timedelta(days=(w - 1) * 7)

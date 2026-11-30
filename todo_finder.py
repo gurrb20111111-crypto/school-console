@@ -45,12 +45,16 @@ def find_cm_db(owner=None):
     return max(dbs, key=mtime)
 
 
+FORWARD_MARK = "보낸 메시지 전달 >>"
+
+
 def strip_quote(text):
-    """회신에 붙은 원문 인용('…님이 보낸글 >> 일시' 줄부터)을 잘라 낸다."""
+    """회신·전달에 붙은 원문('…님이 보낸글 >> 일시', '…님의 보낸 메시지 전달 >> 일시' 줄부터)을 잘라 낸다."""
     text = text or ""
-    i = text.find(QUOTE_MARK)
-    if i < 0:
+    cut = [i for i in (text.find(QUOTE_MARK), text.find(FORWARD_MARK)) if i >= 0]
+    if not cut:
         return text
+    i = min(cut)
     return text[:text.rfind("\n", 0, i) + 1]
 
 
@@ -163,8 +167,14 @@ def _clean(s):
     s = re.sub(r"^[\s\-–·•*#>▶▷○●◎□■◆◇※☞👉✔✅]+", "", s)                # 머리 기호
     s = re.sub(r"^(?:\d{1,2}|[가-하])\s*[.)]\s*(?:\d{1,2}\s*\)\s*)?", "", s)   # 번호 '1.' '가.' '1)'
     s = re.sub(r"^[\s\-–·•*]+", "", s)
-    s = re.sub(r"\s+", " ", s).strip(" :,-~∼()[]")
-    return s
+    s = re.sub(r"\s+", " ", s).strip(" :,-~∼")
+    # 짝 안 맞는 괄호만 걷는다 — '초등] 15:30' → '초등 15:30', '208(변동)'의 닫는 괄호는 살림
+    for op, cl in (("(", ")"), ("[", "]")):
+        if s.count(op) < s.count(cl):
+            s = s.replace(cl, " ", s.count(cl) - s.count(op))
+        elif s.count(op) > s.count(cl):
+            s = s[::-1].replace(op, " ", s.count(op) - s.count(cl))[::-1]
+    return re.sub(r"\s+", " ", s).strip(" :,-~∼")
 
 
 def _strip_dates(line, spans):
@@ -175,10 +185,126 @@ def _strip_dates(line, spans):
     out += line[last:]
     out = re.sub(r"\(\s*\)", " ", out)
     out = re.sub(r"(?:^|\s)(?:~|∼|부터|까지)(?=\s|$)", " ", out)
+    out = re.sub(r"(^|\s)(?:까지|부터)(?=[가-힣])", r"", out)          # '11월 30일(월)까지도장판을' → '도장판을'
+    out = re.sub(r"\s+\.\s+", " ", out)
     out = re.sub(r"\s*(?:은|는|이|가)\s+(?:입니다|이에요|예요)\.?", "", out)      # '제출일은 (날짜)입니다' → '제출일'
     out = re.sub(r"\s+(?:에|에는|까지는)\s+", " ", out)
     out = re.sub(r"(?:마감\s*)?(?:날짜|일시|일자|기한)\s*[:：]?\s*$", "마감", out.strip()) if re.search(r"(?:날짜|일시|일자|기한)\s*[:：]?\s*$", out.strip()) else out
     return _clean(out)
+
+
+# ── 요약: '주제 — 할 일' (2026-11-30) ──
+#  쿨메신저 '제목'은 대개 본문 첫머리(인사말)라 주제가 아니다. 인사·자기소개·'알립니다' 줄을 건너뛴
+#  첫 줄을 주제로 보고, 날짜 줄에서는 받는 사람·높임말을 걷어 할 일만 남겨 둘을 합친다.
+GREET = re.compile(r"^(?:안녕하(?:세요|십니까)|좋은\s*아침|선생님(?:들)?[,!~.^ ]*$|감사합니다|고맙습니다|수고)")
+BOILER = re.compile(r"(?:알립니다|알려\s*드립니다|안내\s*(?:해\s*)?드립니다|안내합니다|읽어\s*주세요|전달\s*드립니다|입니다)[.!~^ ]*$")
+POLITE_END = re.compile(r"\s*(?:을|를)?\s*(?:부탁\s*드립니다|부탁\s*드려요|부탁해요|"
+                        r"(?:해\s*)?주시면\s*(?:감사|고맙)하겠습니다|(?:해\s*)?주시기\s*(?:를\s*)?(?:바랍니다|부탁드립니다)|"
+                        r"바랍니다|해\s*주세요|주세요|알려\s*드립니다|알립니다|안내\s*(?:해\s*)?드립니다|드립니다|입니다|합니다)"
+                        r"[\s.!~^]*$")
+ADDRESSEE = re.compile(r"^(?:[\d,\s학년]*(?:담임|교과|부장|전체|모든)?\s*선생님(?:들)?\s*(?:께서는|께서|께|은|는|들은)\s*)")
+FILLER = re.compile(r"^(?:다름이\s*아니라|다름\s*아니오라|혹시|참고로)\s*,?\s*")
+
+
+def _plain(s):
+    return re.sub(r"[^가-힣A-Za-z0-9]", "", s or "")
+
+
+def _tidy(s):
+    s = re.sub(r"[\^~]{2,}|\^\^|ㅠ+|ㅜ+|ㅎ+|ㅋ+", " ", s or "")
+    s = re.sub(r"\s+", " ", s).strip(" .,!~:")
+    return s
+
+
+def _topic_clean(s):
+    s = _clean(s)
+    s = re.sub(r"^[\[<【(]\s*|\s*[\]>】)]\s*$", "", s)
+    s = FILLER.sub("", s)
+    s = POLITE_END.sub("", _tidy(s))
+    s = re.sub(r"\s*(?:관련(?:하여)?|에\s*대(?:해|한))\s*$", "", s)
+    return _tidy(s)
+
+
+DEPT_PREFIX = re.compile(r"^[가-힣A-Za-z0-9]+?(?:부|계|팀|실|과|위원회)?\s*(?:에서|에서는)\s+")
+
+
+def _topic_from_line(raw):
+    """한 줄 → 주제 후보. 인사·자기소개·부서 이름·받는 사람만 있는 줄이면 ''."""
+    raw = re.sub(r"\s*\((?![^()]*\)\s*\S)[^()]*\)?\s*$", "", raw).strip()   # 끝의 '(큰 창으로 보세요' 같은 덧말
+    if re.search(r"안녕하(?:세요|십니까)", raw) and len(_plain(re.sub(r".*안녕하(?:세요|십니까)[?!.~^ ]*", "", raw))) < 4:
+        return ""                                                   # '1,2,3학년 담임선생님들 안녕하세요?'
+    if GREET.match(raw) or re.match(r"^\(.*\)$", raw) or "첨부" in raw:
+        return ""
+    if re.search(r"입니다[.!~^ ]*$", raw) and len(_plain(raw)) <= 20:   # '생활교육부 ○○○입니다.' 자기소개
+        return ""
+    if re.match(r"^[*\-=_#~]{5,}$", raw):
+        return ""
+    t = raw
+    if BOILER.search(t):                                           # '학교평가 관련하여 안내드립니다' → '학교평가'
+        t = BOILER.sub("", t)
+        t = re.sub(r"\s*(?:관련(?:하여)?|에\s*대(?:하여|해))\s*$", "", t)
+        t = re.sub(r"[가-힣]{2,4}\s*$", lambda m: "" if re.search(r"담당\s*[가-힣]{2,4}$", t) else m.group(0), t)
+    if re.search(r"제가|저희가|메시지|보내\s*드리|드리고자|드렸습|하고자|성공적으로|덕분에|감사|수고|바쁘|도움이", raw):
+        return ""                                                   # 인사·경위 문장은 주제가 아님
+    t = DEPT_PREFIX.sub("", _clean(t))
+    t = _topic_clean(t)
+    if re.search(r"(?:습니다|었다|했다|해요|어요|네요|군요|고자|는데|지만)$", t):
+        return ""
+    if re.fullmatch(r"(?:앞으로의|이번\s*주|다음\s*주|몇\s*가지|주요)?\s*(?:일정|안내|공지|알림|사항|내용)(?:\s*사항)?", t):
+        return ""                                                   # '앞으로의 일정', '몇 가지 일정' 같은 빈 주제
+    if re.search(r"(?:에서|께|님|선생님들?|담당|부|계|팀)$", t) or len(_plain(t)) < 4:
+        return ""                                                   # '고사계에서', '담임선생님께', '생활교육 담당 …'
+    return t[:40]
+
+
+def message_topic(msg, ref):
+    """메시지의 주제 한 구절. 못 찾으면 ''.
+       인사·부서 소개를 건너뛴 첫 줄이 날짜 줄이면(일정 목록 등) 주제를 두지 않고 줄마다 따로 쓴다."""
+    title = (msg.get("title") or "").strip()
+    text = msg.get("text") or ""
+    auto = _plain(text).startswith(_plain(title)[:20]) if title else True     # 제목이 본문 첫머리면 자동 제목
+    if title and not auto:
+        t = _topic_from_line(re.sub(r"\s*\(.*$", "", title) or title)
+        if t:
+            return t
+    for raw in [ln.strip() for ln in text.replace("\r", "").split("\n") if ln.strip()][:6]:
+        if re.match(r"^\s*[\d가-하]?\s*[).]?\s*[^:：]{1,8}[:：]", raw):    # '제출 장소: …' 항목 줄
+            continue
+        if _find_dates(raw, ref):
+            return ""
+        t = _topic_from_line(raw)
+        if t:
+            return t
+    return ""
+
+
+def _action_clean(s):
+    s = ADDRESSEE.sub("", _clean(s))
+    s = FILLER.sub("", s)
+    s = POLITE_END.sub("", _tidy(s))
+    s = re.sub(r"\s*(?:이|가)\s*마감$", " 마감", s)
+    return _tidy(s)
+
+
+def _compose(topic, action, dead):
+    a, t = action, topic
+    if len(_plain(a)) < 4:
+        a = ""
+    if t and a:
+        tt = [w for w in re.findall(r"[가-힣A-Za-z0-9]{2,}", t)]
+        shared = sum(1 for w in tt if w in a)
+        if tt and shared / len(tt) >= 0.5:            # 할 일 줄이 이미 주제를 담고 있음
+            text = a
+        else:
+            tw, aw = t.split(), a.split()
+            if tw and aw and tw[-1] == aw[-1]:         # '도장판 제출 — …생활교육부로 제출' → 끝말 한 번만
+                a = " ".join(aw[:-1])
+            text = "{} — {}".format(t, a) if a else t
+    else:
+        text = t or a
+    if dead and text and "마감" not in text and "까지" not in text:
+        text += " (마감)"
+    return text
 
 
 def find_todos(messages, include_past=False, today=None):
@@ -187,6 +313,7 @@ def find_todos(messages, include_past=False, today=None):
     out, seen = [], set()
     for msg in messages:
         ref = msg["when"].date()
+        topic = message_topic(msg, ref)
         lines = [ln for ln in (msg["text"] or "").replace("\r", "").split("\n")]
         for i, raw in enumerate(lines):
             line = raw.strip()
@@ -206,26 +333,27 @@ def find_todos(messages, include_past=False, today=None):
                     j += 1
                 groups.append((d, end))
                 j += 1
-            body = _strip_dates(line, spans)
+            body = _action_clean(_strip_dates(line, spans))
             ctx = body
-            if len(re.sub(r"[^가-힣A-Za-z]", "", ctx)) < 10:      # '마감 날짜:'처럼 뜻이 짧으면 윗줄을 붙인다
+            if not topic and len(re.sub(r"[^가-힣A-Za-z]", "", ctx)) < 10:   # 주제가 없고 뜻이 짧으면 윗줄을 붙인다
                 for k in range(i - 1, max(-1, i - 5), -1):
                     prev = _clean(lines[k]).strip()
                     # '제출 장소: …' 같은 항목 줄은 건너뛰고 제목 줄을 찾는다
-                    if prev and not _find_dates(prev, ref) and not re.match(r"^[^:：]{1,8}[:：]", prev):
+                    if prev and not _find_dates(prev, ref) and not re.match(r"^[^:：]{1,8}[:：]", prev)                             and not re.search(r"감사|수고|바쁘|안녕|부탁", prev):
                         ctx = (prev + " " + body).strip()
                         break
-            if not re.sub(r"[^가-힣A-Za-z]", "", ctx):
-                ctx = _clean(msg["title"])
             dead = bool(P_DEAD.search(line))
+            ctx = _compose(topic, ctx, dead) if topic else (ctx or _topic_clean(msg["title"]))
             for d, end in groups:
                 last = end or d
                 if not include_past and last < today:
                     continue
-                txt = ctx[:60]
+                txt = ctx[:70]
+                if len(_plain(txt)) < 4 or GREET.match(txt) or re.fullmatch(r"[\s\w]*안녕하(?:세요|십니까)[\s\w?!.~^]*", txt):
+                    continue
                 if end:
                     txt += " (~{}/{})".format(end.month, end.day)
-                if dead and "마감" not in txt and "까지" in line:
+                if dead and "마감" not in txt and "까지" not in txt and not topic:
                     txt += " 마감"
                 key = (d.isoformat(), re.sub(r"\s+", "", txt))
                 if key in seen:
