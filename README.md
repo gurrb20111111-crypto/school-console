@@ -1,5 +1,17 @@
 # 학교업무 통합 콘솔 (School Console)
 
+> **English summary**
+>
+> School Console is a Windows desktop tool I built to cut down my own administrative work as a middle school teacher in Seoul. It brings the separate national school administration systems (NEIS, K-Edufine, e-Alimi, the school notice board, and the timetable program) into one window, and keeps the teacher's own logged-in browser sessions alive so they are not dropped during class.
+>
+> - **How it works:** it drives an already-logged-in Chrome through the Chrome DevTools Protocol (CDP). Instead of storing passwords and logging in on the teacher's behalf, it keeps alive and reads the sessions the teacher logged into. Screens are read through DOM selectors instead of screen coordinates, so it survives changes in resolution and window size.
+> - **Other parts:** it decodes the timetable program's local cache files without a server, drafts recurring K-Edufine documents up to the point just before submission, and sends a call to a classroom whiteboard through [Classroom Call](https://github.com/gurrb20111111-crypto/classroom-call).
+> - **Privacy:** documents that contain student information are processed only on the teacher's PC and are never sent outside.
+> - **Status:** started in June 2026 and in daily use at my school since July 2026. I presented it to colleagues at an in-school teaching workshop on July 4, 2026.
+>
+> I designed the tool and its features; the code was implemented with AI coding assistants. The rest of this README is in Korean.
+
+
 중학교 교사가 자기 업무를 줄이려고 만든 윈도우 데스크톱 도구입니다.
 나이스·K-에듀파인·E알리미·알림장·컴시간을 **하나의 창**에서 보고, 로그인 세션이 끊기지 않게 지켜 줍니다.
 
