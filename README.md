@@ -95,6 +95,10 @@ python school_console.py
 2. [어제는 되던 로그인이 오늘 안 됨 — 범인은 유니코드 한 글자 (2편)](https://blog.naver.com/useryim/224415050000) (2026-09-17)
 3. [담임인데, 우리 반 학생이 왜 결석인지 몰랐습니다 (3편) — 학교업무 통합 콘솔 제작기](https://blog.naver.com/useryim/224418883167) (2026-09-21)
 
+## 관련 연구: M5Stack CoreS3
+
+[CoreS3 — Physical AI and classroom-tool exploration (Part 1)](docs/core-s3/README.md): 수업용 피지컬 컴퓨팅과 GPT·Claude 인터페이스, 무음 Desk Alert 프로토타입을 탐색한 별도 연구 기록(국문 + English summary). 테스트 메일 알림 반응까지 확인했으며 실제 School Console 연동 및 추가 모듈 검증은 아직 진행하지 않았습니다.
+
 ## 라이선스
 
 [GPL-3.0](LICENSE). 자유롭게 쓰고 고치실 수 있지만, 이 코드를 가져다 만든 것도 소스를 공개해야 합니다.
